@@ -21,9 +21,9 @@
 int exl3_gemv_max_m()
 {
     const char* env = std::getenv("EXL3_GEMV_MAX_M");
-    if (!env) return 8;
+    if (!env) return 16;
     int v = atoi(env);
-    return v < 1 ? 1 : (v > 8 ? 8 : v);
+    return v < 1 ? 1 : (v > 16 ? 16 : v);
 }
 
 static bool exl3_gemv_mr_m1_enabled()
@@ -128,13 +128,37 @@ static inline size_t exl3_gemv_mr_smem_bytes(int warps, int M)
     return (size_t) warps * M * EXL3_GEMV_TILES_TMAX * 16 * sizeof(float);
 }
 
-static inline int exl3_gemv_mr_row_tile(int size_m)
+// Row tiles wider than 8 need a kernel instantiation with that exact M; only the
+// (K, cb) pairs the WMMA16 / wide-tile cores are tuned and compiled for get them.
+// pb == cb == 2 is the shipped rate for the 16-row verify step (DFlash-2 block_size).
+static inline bool exl3_gemv_mr_k_has_ext_m(int K, int cb)
 {
-    return size_m <= 1 ? 1 : (size_m <= 2 ? 2 : (size_m <= 4 ? 4 : 8));
+    if (cb != 2) return false;
+    return (K >= 2 && K <= 6) || K == EXL3_HALF_BITS(2) || K == EXL3_HALF_BITS(3);
 }
 
-static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
+// 0 = no row tile for this (size_m, K, cb): the caller falls through to the
+// cooperative kernels instead of launching a shape with no instantiation.
+static inline int exl3_gemv_mr_row_tile(int size_m, int K = 4, int cb = 2)
 {
+    if (size_m <= 1) return 1;
+    if (size_m <= 2) return 2;
+    if (size_m <= 4) return 4;
+    if (exl3_gemv_mr_k_has_ext_m(K, cb))
+    {
+        if (size_m == 5) return 5;
+        if (size_m == 6) return 6;
+        if (size_m <= 8) return 8;
+        if (size_m <= 16) return 16;
+        return 0;
+    }
+    return size_m <= 8 ? 8 : 0;
+}
+
+// M == 16 (WMMA, T = 2) pins warps = 8 (16 KB LDS, 1 instantiation instead of 3).
+static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm, int m_tile = 1)
+{
+    if (m_tile == 16) return 8;
     if (n_tiles > EXL3_GEMV_SPLITK_MAX_TILES) return 4;
     return exl3_gemv_splitk_warps(size_k / 16, n_tiles, bszm);
 }
@@ -170,6 +194,7 @@ bool exl3_gemv_multirow_try_launch
 )
 {
     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
+    if (exl3_gemv_mr_row_tile(size_m, K, cb) == 0) return false;
     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
     if (size_k % 128 || size_n % 128) return false;
     if (!suh_ptr || !A_had_ptr || !svh_ptr) return false;
@@ -208,8 +233,8 @@ bool exl3_gemv_multirow_try_launch
     // 2. GEMV, M rows per warp, fused output epilogue
     {
         int n_tiles = size_n / 16;
-        int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1);
-        int m_tile = exl3_gemv_mr_row_tile(size_m);
+        const int m_tile = exl3_gemv_mr_row_tile(size_m, K, cb);
+        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1, m_tile);
         int core = exl3_gemv_core_mode();
         int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, 1, warps);
         size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
@@ -276,6 +301,7 @@ bool exl3_mgemv_multirow_try_launch
 )
 {
     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
+    if (exl3_gemv_mr_row_tile(size_m, K, cb) == 0) return false;
     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
     if (size_k % 128 || size_n % 128) return false;
     const bool weighted = weights_ptr != nullptr;
@@ -333,8 +359,8 @@ bool exl3_mgemv_multirow_try_launch
     {
         int n_tiles = size_n / 16;
         int bszm_rule = (num_tokens > 1 && bszm % num_tokens == 0) ? bszm / num_tokens : bszm;
-        int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm_rule);
-        int m_tile = exl3_gemv_mr_row_tile(size_m);
+        const int m_tile = exl3_gemv_mr_row_tile(size_m, K, cb);
+        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm_rule, m_tile);
         int core = exl3_gemv_core_mode();
         int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, bszm, warps);
         int weighted_i = weighted ? 1 : 0;
@@ -456,8 +482,8 @@ bool exl3_mgemv_multirow_conv1d_try_launch
     // 2. Sliced GEMV with fused output Hadamard + GDN conv1d + SiLU epilogue
     {
         int n_tiles = size_n / 16;
-        int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm_out);
-        int m_tile = exl3_gemv_mr_row_tile(size_m);
+        const int m_tile = exl3_gemv_mr_row_tile(size_m, K, cb);
+        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm_out, m_tile);
         if (m_tile > 4) m_tile = 4;
         int core = exl3_gemv_core_mode();
         int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, bszm_out, warps);
