@@ -7,6 +7,7 @@
 //     1 = gated_rms_norm_rtc  (K_TY_FP32, K_TW_BF16, K_TG_FP32, K_THREADS: 32/1024)
 //     2 = rope_rtc            (K_ROPE_MODE: 1=GPTJ/2=NEOX, K_NORM_BF16)
 //     3 = l4_scale_q_rtc      ()
+//     4 = rms_norm_sandwich_rtc (K_TY_FP32, K_TO_FP32, K_TW_BF16, K_TR_FP16)
 
 #include "rtc_types.cuh"
 #include "rtc_fp16.cuh"
@@ -23,6 +24,9 @@
 #endif
 #ifndef K_TY_FP32
 #define K_TY_FP32 0
+#endif
+#ifndef K_TO_FP32
+#define K_TO_FP32 0
 #endif
 #ifndef K_TW_BF16
 #define K_TW_BF16 0
@@ -780,6 +784,255 @@ void l4_scale_q_rtc
     rtc_half2* ptr = (rtc_half2*) (q + (i64) row * row_stride) + t;
     rtc_half2 v = *ptr;
     *ptr = rtc_f2_to_h2(rtc_h2_lo_f(v) * scaling, rtc_h2_hi_f(v) * scaling);
+}
+
+
+// ============================================================================================
+// KERNEL_KIND 4: rms_norm_sandwich_rtc
+// ============================================================================================
+// Fused sandwich RMSNorm:
+//   r += rms_norm(y_sub, w_post, eps_post, bias_post, scale_post)   (in place)
+//   out = rms_norm(r, w_pre, eps_pre, bias_pre, scale_pre)
+// Single-pass register-cached kernel for dim <= 16384 (float4 x {1,2,4}/thread),
+// eliminating 1 kernel launch and 1 fp32 residual global write+read round-trip per
+// sandwich boundary (98x per decode step on Muse-Glimmer-1.5-30B).
+// Bit-identical to calling rms_norm(..., add_residual=true) + rms_norm(...).
+//
+// Macros: K_TY_FP32 (y_sub), K_TO_FP32 (out), K_TW_BF16 (both weights), K_TR_FP16 (residual)
+
+#elif KERNEL_KIND == 4
+
+template <bool input_fp32, bool output_fp32, bool weight_bf16, bool residual_fp16>
+RTC_INLINE void rms_norm_sandwich_body
+(
+    const void* __restrict__ y_sub_raw,
+    const void* __restrict__ w_post_raw,
+    const void* __restrict__ w_pre_raw,
+    void* __restrict__ r_raw,
+    void* __restrict__ out_raw,
+    const float eps_post,
+    const float bias_post,
+    const float scale_post,
+    const float eps_pre,
+    const float bias_pre,
+    const float scale_pre,
+    const int rows,
+    const int dim
+)
+{
+    const int t = threadIdx.x;
+    const int warp_id = t >> 5;
+    const int lane_id = t & 31;
+    const int row = blockIdx.x;
+    const u64 row_off = (u64) row * (u64) dim;
+    const int columns = dim >> 2;
+
+    auto read_y = [&] (float4& f4, int col)
+    {
+        if constexpr (input_fp32)
+            f4 = ((const float4*) ((const float*) y_sub_raw + row_off))[col];
+        else
+            rtc_read_half4<true>(f4, ((const rtc_half4*) ((const rtc_half*) y_sub_raw + row_off)) + col);
+    };
+
+    auto read_w = [&] (float4& w4, const void* w, int col)
+    {
+        if constexpr (weight_bf16) rtc_read_bf16_4(w4, ((const uint2*) w) + col);
+        else                       rtc_read_half4<false>(w4, ((const rtc_half4*) w) + col);
+    };
+
+    auto read_resid = [&] (float4& r4, int col)
+    {
+        if constexpr (residual_fp16)
+            rtc_read_half4<false>(r4, ((const rtc_half4*) ((const rtc_half*) r_raw + row_off)) + col);
+        else
+            r4 = ((const float4*) ((const float*) r_raw + row_off))[col];
+    };
+
+    auto write_resid = [&] (float4& f4, int col)
+    {
+        if constexpr (residual_fp16)
+        {
+            rtc_half4 h4;
+            h4.x = rtc_f2_to_h2(f4.x, f4.y);
+            h4.y = rtc_f2_to_h2(f4.z, f4.w);
+            ((rtc_half4*) ((rtc_half*) r_raw + row_off))[col] = h4;
+            f4.x = rtc_h2_lo_f(h4.x);
+            f4.y = rtc_h2_hi_f(h4.x);
+            f4.z = rtc_h2_lo_f(h4.y);
+            f4.w = rtc_h2_hi_f(h4.y);
+        }
+        else
+        {
+            ((float4*) ((float*) r_raw + row_off))[col] = f4;
+        }
+    };
+
+    auto apply_post_add_resid = [&] (float4& f4, int col, float rmf_post)
+    {
+        if (w_post_raw)
+        {
+            float4 w4;
+            read_w(w4, w_post_raw, col);
+            if (bias_post != 0.0f)
+            {
+                w4.x += bias_post;
+                w4.y += bias_post;
+                w4.z += bias_post;
+                w4.w += bias_post;
+            }
+            rtc_apply4(f4, w4, rmf_post);
+        }
+        else
+        {
+            rtc_apply4_nw(f4, rmf_post);
+        }
+        float4 r4;
+        read_resid(r4, col);
+        f4.x += r4.x;
+        f4.y += r4.y;
+        f4.z += r4.z;
+        f4.w += r4.w;
+        write_resid(f4, col);
+    };
+
+    auto apply_pre_store = [&] (float4& f4, int col, float rmf_pre)
+    {
+        if (w_pre_raw)
+        {
+            float4 w4;
+            read_w(w4, w_pre_raw, col);
+            if (bias_pre != 0.0f)
+            {
+                w4.x += bias_pre;
+                w4.y += bias_pre;
+                w4.z += bias_pre;
+                w4.w += bias_pre;
+            }
+            rtc_apply4(f4, w4, rmf_pre);
+        }
+        else
+        {
+            rtc_apply4_nw(f4, rmf_pre);
+        }
+        if constexpr (output_fp32)
+            ((float4*) ((float*) out_raw + row_off))[col] = f4;
+        else
+            rtc_write_half4(f4, ((rtc_half4*) ((rtc_half*) out_raw + row_off)) + col);
+    };
+
+    if (columns <= (int) blockDim.x)
+    {
+        float4 x0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float s_post = 0.0f;
+        if (t < columns) { read_y(x0, t); s_post = rtc_sum_sq4(s_post, x0); }
+        s_post = rtc_reduce_dyn(s_post, warp_id, lane_id);
+        float rmf_post = rsqrtf(s_post / (float) dim + eps_post) * scale_post;
+
+        float s_pre = 0.0f;
+        if (t < columns) { apply_post_add_resid(x0, t, rmf_post); s_pre = rtc_sum_sq4(s_pre, x0); }
+        s_pre = rtc_reduce_dyn(s_pre, warp_id, lane_id);
+        float rmf_pre = rsqrtf(s_pre / (float) dim + eps_pre) * scale_pre;
+        if (t < columns) apply_pre_store(x0, t, rmf_pre);
+    }
+    else if (columns <= 2 * (int) blockDim.x)
+    {
+        float4 x0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 x1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const int c0 = t;
+        const int c1 = t + (int) blockDim.x;
+        float s_post = 0.0f;
+        read_y(x0, c0); s_post = rtc_sum_sq4(s_post, x0);
+        if (c1 < columns) { read_y(x1, c1); s_post = rtc_sum_sq4(s_post, x1); }
+        s_post = rtc_reduce_dyn(s_post, warp_id, lane_id);
+        float rmf_post = rsqrtf(s_post / (float) dim + eps_post) * scale_post;
+
+        float s_pre = 0.0f;
+        apply_post_add_resid(x0, c0, rmf_post); s_pre = rtc_sum_sq4(s_pre, x0);
+        if (c1 < columns) { apply_post_add_resid(x1, c1, rmf_post); s_pre = rtc_sum_sq4(s_pre, x1); }
+        s_pre = rtc_reduce_dyn(s_pre, warp_id, lane_id);
+        float rmf_pre = rsqrtf(s_pre / (float) dim + eps_pre) * scale_pre;
+
+        apply_pre_store(x0, c0, rmf_pre);
+        if (c1 < columns) apply_pre_store(x1, c1, rmf_pre);
+    }
+    else if (columns <= 4 * (int) blockDim.x)
+    {
+        float4 xs[4];
+        float s_post = 0.0f;
+        RTC_UNROLL
+        for (int k = 0; k < 4; ++k)
+        {
+            int col = t + k * (int) blockDim.x;
+            if (col < columns) { read_y(xs[k], col); s_post = rtc_sum_sq4(s_post, xs[k]); }
+        }
+        s_post = rtc_reduce_dyn(s_post, warp_id, lane_id);
+        float rmf_post = rsqrtf(s_post / (float) dim + eps_post) * scale_post;
+
+        float s_pre = 0.0f;
+        RTC_UNROLL
+        for (int k = 0; k < 4; ++k)
+        {
+            int col = t + k * (int) blockDim.x;
+            if (col < columns) { apply_post_add_resid(xs[k], col, rmf_post); s_pre = rtc_sum_sq4(s_pre, xs[k]); }
+        }
+        s_pre = rtc_reduce_dyn(s_pre, warp_id, lane_id);
+        float rmf_pre = rsqrtf(s_pre / (float) dim + eps_pre) * scale_pre;
+        RTC_UNROLL
+        for (int k = 0; k < 4; ++k)
+        {
+            int col = t + k * (int) blockDim.x;
+            if (col < columns) apply_pre_store(xs[k], col, rmf_pre);
+        }
+    }
+    else
+    {
+        float s_post = 0.0f;
+        for (int col = t; col < columns; col += (int) blockDim.x)
+        {
+            float4 f4; read_y(f4, col); s_post = rtc_sum_sq4(s_post, f4);
+        }
+        s_post = rtc_reduce_dyn(s_post, warp_id, lane_id);
+        float rmf_post = rsqrtf(s_post / (float) dim + eps_post) * scale_post;
+
+        float s_pre = 0.0f;
+        for (int col = t; col < columns; col += (int) blockDim.x)
+        {
+            float4 f4; read_y(f4, col); apply_post_add_resid(f4, col, rmf_post); s_pre = rtc_sum_sq4(s_pre, f4);
+        }
+        s_pre = rtc_reduce_dyn(s_pre, warp_id, lane_id);
+        float rmf_pre = rsqrtf(s_pre / (float) dim + eps_pre) * scale_pre;
+
+        for (int col = t; col < columns; col += (int) blockDim.x)
+        {
+            float4 f4;
+            read_resid(f4, col);
+            apply_pre_store(f4, col, rmf_pre);
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(1024)
+void rms_norm_sandwich_rtc
+(
+    const void* __restrict__ y_sub,
+    const void* __restrict__ w_post,
+    const void* __restrict__ w_pre,
+    void* __restrict__ r,
+    void* __restrict__ out,
+    const float eps_post,
+    const float bias_post,
+    const float scale_post,
+    const float eps_pre,
+    const float bias_pre,
+    const float scale_pre,
+    const int rows,
+    const int dim
+)
+{
+    rms_norm_sandwich_body<(K_TY_FP32 != 0), (K_TO_FP32 != 0), (K_TW_BF16 != 0), (K_TR_FP16 != 0)>(
+        y_sub, w_post, w_pre, r, out,
+        eps_post, bias_post, scale_post, eps_pre, bias_pre, scale_pre, rows, dim);
 }
 
 #endif

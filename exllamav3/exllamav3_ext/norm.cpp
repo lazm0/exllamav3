@@ -283,3 +283,91 @@ void gated_rms_norm
 {
     gated_rms_norm_gr(x, w, y, g, epsilon, constant_bias, nullptr, w_groups, gate_first, gate_act);
 }
+
+void rms_norm_sandwich
+(
+    at::Tensor y_sub,
+    c10::optional<at::Tensor> w_post,
+    c10::optional<at::Tensor> w_pre,
+    at::Tensor r,
+    at::Tensor out,
+    float eps_post,
+    float bias_post,
+    float scale_post,
+    float eps_pre,
+    float bias_pre,
+    float scale_pre
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(y_sub.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DIV(y_sub, -1, 4);
+    TORCH_CHECK_SHAPES_FULL(y_sub, r);
+    TORCH_CHECK_SHAPES_FULL(y_sub, out);
+
+    auto ty = y_sub.scalar_type();
+    auto tr = r.scalar_type();
+    auto to = out.scalar_type();
+    auto tw = at::kHalf;
+    const void* wp_ptr = OPTPTR(w_post);
+    const void* wr_ptr = OPTPTR(w_pre);
+    if (w_post.has_value())
+    {
+        TORCH_CHECK_SHAPES(y_sub, -1, w_post.value(), 0, 1);
+        tw = w_post.value().scalar_type();
+    }
+    if (w_pre.has_value())
+    {
+        TORCH_CHECK_SHAPES(y_sub, -1, w_pre.value(), 0, 1);
+        if (w_post.has_value()) TORCH_CHECK(w_pre.value().scalar_type() == tw, "rms_norm_sandwich: weight dtypes must match");
+        tw = w_pre.value().scalar_type();
+    }
+
+    int rows = 1;
+    for (int i = 0; i < y_sub.dim() - 1; ++i) rows *= (int) y_sub.size(i);
+    int dim = (int) y_sub.size(-1);
+    TORCH_CHECK(dim > 0, "rms_norm_sandwich: empty dim");
+    if (!rows) return;
+
+    bool ty_ok = (ty == at::kHalf || ty == at::kFloat);
+    bool to_ok = (to == at::kHalf || to == at::kFloat);
+    bool tw_ok = (tw == at::kHalf || tw == at::kBFloat16);
+    bool tr_ok = (tr == at::kHalf || tr == at::kFloat);
+    TORCH_CHECK(ty_ok && to_ok && tw_ok && tr_ok, "rms_norm_sandwich: unsupported dtype combination");
+
+    int ty_f32 = ty == at::kFloat ? 1 : 0;
+    int to_f32 = to == at::kFloat ? 1 : 0;
+    int tw_bf16 = tw == at::kBFloat16 ? 1 : 0;
+    int tr_f16 = tr == at::kHalf ? 1 : 0;
+
+    int threads = MIN(NORM_MAX_THREADS, CEIL_DIVIDE(dim / 4, 32) * 32);
+
+    char key[80];
+    snprintf(key, sizeof(key), "norm_sandwich_y%d_o%d_w%d_r%d_t%d", ty_f32, to_f32, tw_bf16, tr_f16, threads);
+    auto k = rtc_get_or_compile(
+        y_sub.get_device(),
+        key,
+        {"rtc_kernels/norm_rope.cuh"},
+        "rms_norm_sandwich_rtc",
+        {
+            {"KERNEL_KIND", "4"},
+            {"K_TY_FP32",   std::to_string(ty_f32)},
+            {"K_TO_FP32",   std::to_string(to_f32)},
+            {"K_TW_BF16",   std::to_string(tw_bf16)},
+            {"K_TR_FP16",   std::to_string(tr_f16)},
+        },
+        {},
+        threads, 1, 1,
+        0
+    );
+
+    void* y_p = y_sub.data_ptr();
+    void* r_p = r.data_ptr();
+    void* o_p = out.data_ptr();
+    void* args[] = {
+        &y_p, &wp_ptr, &wr_ptr, &r_p, &o_p,
+        &eps_post, &bias_post, &scale_post, &eps_pre, &bias_pre, &scale_pre, &rows, &dim
+    };
+    k->launch(rows, 1, 1, args, stream);
+}
