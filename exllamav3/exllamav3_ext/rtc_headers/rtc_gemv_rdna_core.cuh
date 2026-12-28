@@ -167,7 +167,14 @@ RTC_INLINE int frag_c_col(int lane, int i)
 }
 }  // namespace rtc_wmma16
 
-template <int bits, int cb, int T = 2>
+// LDS-transpose variant (gfx11): the decoded B tile is staged through a
+// per-wave LDS scratch (stride 12 dwords -> conflict-free ds_read_b128), and A
+// is loaded as one coalesced 16 B vector per lane and redistributed through LDS
+// (the WMMA A fragment wants 16 contiguous halves of one row per lane, which is
+// a transpose relative to the coalesced layout). U=2 software pipelining hides
+// the global latency behind decode + WMMA. Reuses the caller's sh_red buffer
+// (2048 B/wave at T=2) as scratch, so no extra LDS is allocated.
+template <int bits, int cb, int T = 2, int U = 2>
 RTC_INLINE void rtc_exl3_gemv_dot_tile_wmma16
 (
     const rtc_half* __restrict__ A,
@@ -179,6 +186,7 @@ RTC_INLINE void rtc_exl3_gemv_dot_tile_wmma16
     const int kb_begin,
     const int kb_end,
     rtc_wmma16::RtcWmmaFragC* acc_c,
+    u32* __restrict__ sh_warp,   // 512 dwords (2048 B) private to this wave32
     const int rows_valid = 16
 )
 {
@@ -198,16 +206,19 @@ RTC_INLINE void rtc_exl3_gemv_dot_tile_wmma16
     RTC_UNROLL
     for (int i = 0; i < R; ++i) off[i] = lp.off[i];
 
-    const int a_row_idx = (lane & 15) < row_last ? (lane & 15) : row_last;
-    const int col = lane & 15;
-    const int base_lane = (col & 7) * 4;
-    const bool is_hi = (col >= 8);
-
     RTC_UNROLL
     for (int t = 0; t < T; ++t) acc_c[t].clear();
 
     const u32 b_stride = (u32) n_tiles_u * tile_bytes;
     rtc_exl3_g_char* b_c = (rtc_exl3_g_char*) (const char*) B + ((u64) kb_begin_u * n_tiles_u + tile_n_u) * tile_bytes;
+
+#if defined(__gfx12__)
+    // gfx12 keeps the in-register shuffle transpose: k = 8*(lane/16)..+7 operands
+    // and contiguous C columns make the staging round trip a loss there.
+    const int a_row_idx = (lane & 15) < row_last ? (lane & 15) : row_last;
+    const int col = lane & 15;
+    const int base_lane = (col & 7) * 4;
+    const bool is_hi = (col >= 8);
     const rtc_half* a_row_ptr = A + (u64) a_row_idx * lda_u + kb_begin_u * 16;
 
     for (int k = kb_begin_u; k < kb_end_u; ++k)
@@ -223,11 +234,7 @@ RTC_INLINE void rtc_exl3_gemv_dot_tile_wmma16
                 raw[t][i] = rtc_exl3_ld_g(b_c + t * tile_bytes, off[i]);
 
         rtc_wmma16::rtc_frag_f16 frag_a;
-#if defined(__gfx12__)
         frag_a = *((const rtc_wmma16::rtc_frag_f16*) (a_row_ptr + ((lane & 16) >> 1)));
-#else
-        frag_a = *((const rtc_wmma16::rtc_frag_f16*) a_row_ptr);
-#endif
 
         RTC_UNROLL
         for (int t = 0; t < T; ++t)
@@ -241,7 +248,6 @@ RTC_INLINE void rtc_exl3_gemv_dot_tile_wmma16
 
             rtc_wmma16::rtc_frag_f16 frag_b;
             u32* bp = (u32*) &frag_b;
-#if defined(__gfx12__)
             if (!(lane & 16))
             {
                 RTC_UNROLL
@@ -264,25 +270,131 @@ RTC_INLINE void rtc_exl3_gemv_dot_tile_wmma16
                     bp[q] = is_hi ? v1 : v0;
                 }
             }
-#else
-            RTC_UNROLL
-            for (int q = 0; q < 4; ++q)
-            {
-                int sl = base_lane + q;
-                u32 v0_lo = rtc_shfl(f00, sl);
-                u32 v1_lo = rtc_shfl(f10, sl);
-                u32 v0_hi = rtc_shfl(f01, sl);
-                u32 v1_hi = rtc_shfl(f11, sl);
-                bp[q]     = is_hi ? v1_lo : v0_lo;
-                bp[q + 4] = is_hi ? v1_hi : v0_hi;
-            }
-#endif
             rtc_wmma16::mma_sync(acc_c[t], frag_a, frag_b);
         }
 
         b_c += b_stride;
         a_row_ptr += 16;
     }
+#else
+    // gfx1100 RDNA3 fast path:
+    //   sh_b[16][12] = sh_warp + 0   (192 dwords = 768 B, stride 12 -> 0-conflict ds_read_b128)
+    //   sh_a[16][12] = sh_warp + 192 (192 dwords = 768 B, coalesced 16B A load)
+    u32* __restrict__ sh_b = sh_warp;
+    u32* __restrict__ sh_a = sh_warp + 192;
+
+    const int col = lane & 15;
+    const int c_wr = lane >> 2;         // 0..7
+    const int q_wr = lane & 3;          // 0..3
+    const int b_wr0 = c_wr * 12 + q_wr * 2;
+    const int b_wr1 = (c_wr + 8) * 12 + q_wr * 2;
+    const int b_rd0 = col * 12;
+
+    const int a_ld_raw = lane >> 1;     // 0..15
+    const int a_ld_row = a_ld_raw < row_last ? a_ld_raw : row_last;
+    const int a_ld_half = lane & 1;     // 0 or 1 (8 halves = 16 B each)
+    const int a_wr_off = a_ld_raw * 12 + a_ld_half * 4;
+    rtc_exl3_g_char* a_base = (rtc_exl3_g_char*) (const char*) (A + kb_begin_u * 16);
+    u32 a_off = (u32) ((u64) a_ld_row * (lda_u * 2) + a_ld_half * 16);
+
+    auto load_a_g = [](rtc_exl3_g_char* base, u32 off) -> uint4
+    {
+        // ds_read_b128 / global_load_b128: one 16 B vector per lane
+        typedef unsigned int rtc_v4u __attribute__((ext_vector_type(4)));
+        typedef __attribute__((address_space(1))) const rtc_v4u rtc_g_v4u;
+        rtc_v4u v = *(rtc_g_v4u*) (base + off);
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    };
+
+    auto do_step = [&](const u32 raw_u[][R], const uint4 av_u)
+    {
+        *reinterpret_cast<uint4*>(&sh_a[a_wr_off]) = av_u;
+        asm volatile("" ::: "memory");
+        rtc_wmma16::rtc_frag_f16 frag_a;
+        uint4* ap = reinterpret_cast<uint4*>(&frag_a);
+        ap[0] = *reinterpret_cast<const uint4*>(&sh_a[b_rd0 + 0]);
+        ap[1] = *reinterpret_cast<const uint4*>(&sh_a[b_rd0 + 4]);
+
+        RTC_UNROLL
+        for (int t = 0; t < T; ++t)
+        {
+            RtcFragB frag0, frag1;
+            rtc_exl3_dq_tile_decode<bits, cb>(raw_u[t], lp, frag0, frag1);
+            const u32 f00 = frag0[0].raw;
+            const u32 f01 = frag0[1].raw;
+            const u32 f10 = frag1[0].raw;
+            const u32 f11 = frag1[1].raw;
+
+            *reinterpret_cast<uint2*>(&sh_b[b_wr0]) = make_uint2(f00, f01);
+            *reinterpret_cast<uint2*>(&sh_b[b_wr1]) = make_uint2(f10, f11);
+            asm volatile("" ::: "memory");
+
+            const uint4 r0 = *reinterpret_cast<const uint4*>(&sh_b[b_rd0 + 0]);
+            const uint4 r1 = *reinterpret_cast<const uint4*>(&sh_b[b_rd0 + 4]);
+
+            rtc_wmma16::rtc_frag_f16 frag_b;
+            u32* bp = reinterpret_cast<u32*>(&frag_b);
+            bp[0] = r0.x;
+            bp[1] = r0.z;
+            bp[2] = r1.x;
+            bp[3] = r1.z;
+            bp[4] = r0.y;
+            bp[5] = r0.w;
+            bp[6] = r1.y;
+            bp[7] = r1.w;
+
+            rtc_wmma16::mma_sync(acc_c[t], frag_a, frag_b);
+        }
+    };
+
+    int k = kb_begin_u;
+    if constexpr (U > 1)
+    {
+        for (; k + U <= kb_end_u; k += U)
+        {
+            RTC_UNROLL
+            for (int i = 0; i < R; ++i) rtc_exl3_opaque(off[i]);
+            rtc_exl3_opaque(a_off);
+
+            u32 raw[U][T][R];
+            uint4 av[U];
+            RTC_UNROLL
+            for (int u = 0; u < U; ++u)
+            {
+                RTC_UNROLL
+                for (int t = 0; t < T; ++t)
+                    RTC_UNROLL
+                    for (int i = 0; i < R; ++i)
+                        raw[u][t][i] = rtc_exl3_ld_g(b_c + (u64) u * b_stride + t * tile_bytes, off[i]);
+                av[u] = load_a_g(a_base + u * 32, a_off);
+            }
+            RTC_UNROLL
+            for (int u = 0; u < U; ++u)
+                do_step(raw[u], av[u]);
+
+            b_c += (u64) U * b_stride;
+            a_base += U * 32;
+        }
+    }
+    for (; k < kb_end_u; ++k)
+    {
+        RTC_UNROLL
+        for (int i = 0; i < R; ++i) rtc_exl3_opaque(off[i]);
+        rtc_exl3_opaque(a_off);
+
+        u32 raw[T][R];
+        RTC_UNROLL
+        for (int t = 0; t < T; ++t)
+            RTC_UNROLL
+            for (int i = 0; i < R; ++i)
+                raw[t][i] = rtc_exl3_ld_g(b_c + t * tile_bytes, off[i]);
+        uint4 av = load_a_g(a_base, a_off);
+        do_step(raw, av);
+
+        b_c += b_stride;
+        a_base += 32;
+    }
+#endif
 }
 
 template <int bits>
@@ -708,13 +820,15 @@ RTC_INLINE void rtc_exl3_gemv_dot_tile_splitk_t
         rtc_wmma16::RtcWmmaFragC acc_c[T];
         RTC_UNROLL
         for (int t = 0; t < T; ++t) acc_c[t].clear();
+        u32* sh_warp = (u32*) (sh_red + warp_id * RTC_EXL3_GEMV_TILES_TMAX * 16 * 16);
         if (kb0 < kb1)
         {
             if (T > 1 && tpb == T)
-                rtc_exl3_gemv_dot_tile_wmma16<bits, cb, T>(A, lda, B, n_tiles, tile_n0, lane, kb0, kb1, acc_c, rows_valid);
+                rtc_exl3_gemv_dot_tile_wmma16<bits, cb, T, 2>(A, lda, B, n_tiles, tile_n0, lane, kb0, kb1, acc_c, sh_warp, rows_valid);
             else
-                rtc_exl3_gemv_dot_tile_wmma16<bits, cb, 1>(A, lda, B, n_tiles, tile_n0, lane, kb0, kb1, acc_c, rows_valid);
+                rtc_exl3_gemv_dot_tile_wmma16<bits, cb, 1, 2>(A, lda, B, n_tiles, tile_n0, lane, kb0, kb1, acc_c, sh_warp, rows_valid);
         }
+        __syncthreads();
         const int row = lane & 15;
         RTC_UNROLL
         for (int t = 0; t < T; ++t)
