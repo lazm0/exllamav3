@@ -898,6 +898,100 @@ __device__ __forceinline__ void exl3_gemv_mr_body
     // tile's rows keep the one-tile chain and reduction order. M == 16 uses
     // native WMMA with T = 2 (16 VGPRs for C, shared A loads).
     constexpr int T = EXL3_GEMV_TILES_TMAX;
+    if constexpr (M == 16)
+    {
+        // Zero-stack-spill WMMA M=16 path:
+        // - U=1 keeps VGPRs low (full occupancy) and avoids stack allocation of float acc[32]
+        // - All WARPS_PER_BLOCK warps reduce sh_red and execute had_out_128 in parallel!
+        const int num_k_tiles = size_k / 16;
+        const int chunk = (num_k_tiles + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+        const int kb0 = exl3_uni(warp_id) * chunk;
+        const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
+
+        WmmaFragC acc_c[T];
+        #pragma unroll
+        for (int t = 0; t < T; ++t) acc_c[t].clear();
+        uint32_t* sh_warp = reinterpret_cast<uint32_t*>(sh_red + warp_id * T * 16 * 16);
+        if (kb0 < kb1)
+        {
+            if (T > 1 && tpb == T)
+                exl3_gemv_dot_tile_wmma16<bits, cb, T, 2>(A, lda, B, n_tiles_j, tile_n, lane, kb0, kb1, acc_c, sh_warp, rows_valid);
+            else
+                exl3_gemv_dot_tile_wmma16<bits, cb, 1, 2>(A, lda, B, n_tiles_j, tile_n, lane, kb0, kb1, acc_c, sh_warp, rows_valid);
+        }
+        __syncthreads();
+
+        const int row = lane & 15;
+        #pragma unroll
+        for (int t = 0; t < T; ++t)
+        {
+            if (t < tpb)
+            {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                {
+                    const int col = rdna_wmma::frag_c_col(lane, i);
+                    sh_red[(warp_id * T * 16 + t * 16 + row) * 16 + col] = acc_c[t][i];
+                }
+            }
+        }
+        __syncthreads();
+
+        // Parallel split-K reduction & direct store across all WARPS_PER_BLOCK warps
+        if (lane < 16)
+        {
+            for (int t = 0; t < tpb; ++t)
+            {
+                for (int r = warp_id; r < rows_valid; r += WARPS_PER_BLOCK)
+                {
+                    float total = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < WARPS_PER_BLOCK; ++w)
+                        total += sh_red[(w * T * 16 + t * 16 + r) * 16 + lane];
+                    const int64_t out_idx = row_off + (int64_t) r * ldc + (tile_n + t) * 16 + lane;
+                    if constexpr (c_fp32)
+                        ((float*) Cb)[out_idx] = total;
+                    else
+                        ((half*) Cb)[out_idx] = __float2half(total);
+                }
+            }
+        }
+        __syncthreads();
+        __threadfence();
+
+        // Parallel had_out_128 epilogue across all WARPS_PER_BLOCK warps
+        // Reuse sh_red[0..T-1] instead of a static __shared__ var so dynamic shared_mem stays 16B-aligned!
+        int* sh_won = reinterpret_cast<int*>(sh_red);
+        if (warp_id == 0 && lane < tpb)
+        {
+            const int tn = tile_n + lane;
+            int old = atomicAdd(seg_counters + tn / 8, 1);
+            sh_won[lane] = (old == 7) ? 1 : 0;
+        }
+        __syncthreads();
+
+        const float r_scale = 0.088388347648f;
+        for (int t = 0; t < tpb; ++t)
+        {
+            if (sh_won[t])
+            {
+                const int tn = tile_n + t;
+                const int seg = tn / 8;
+                __threadfence();
+                if (warp_id == 0 && lane == 0) seg_counters[seg] = 0;
+                for (int r = warp_id; r < rows_valid; r += WARPS_PER_BLOCK)
+                {
+                    const int64_t seg_off = row_off + (int64_t) r * ldc + (int64_t) seg * 128;
+                    if constexpr (c_fp32)
+                        exl3_gemv_had_out_128_f(((float*) Cb) + seg_off, svh + seg * 128, r_scale, lane);
+                    else
+                        exl3_gemv_had_out_128_h(((half*) Cb) + seg_off, svh + seg * 128, r_scale, lane);
+                }
+            }
+        }
+        return;
+    }
+
     float acc[T * M];
     exl3_gemv_dot_tile_splitk_t<bits, cb, WARPS_PER_BLOCK, M, false, T>
     (

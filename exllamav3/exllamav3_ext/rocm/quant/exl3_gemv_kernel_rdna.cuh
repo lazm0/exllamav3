@@ -381,13 +381,15 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_splitk_t
         WmmaFragC acc_c[T];
         #pragma unroll
         for (int t = 0; t < T; ++t) acc_c[t].clear();
+        uint32_t* sh_warp = reinterpret_cast<uint32_t*>(sh_red + warp_id * EXL3_GEMV_TILES_TMAX * 16 * 16);
         if (kb0 < kb1)
         {
             if (T > 1 && tpb == T)
-                exl3_gemv_dot_tile_wmma16<bits, cb, T>(A, lda, B, n_tiles, tile_n0, lane, kb0, kb1, acc_c, rows_valid);
+                exl3_gemv_dot_tile_wmma16<bits, cb, T, 2>(A, lda, B, n_tiles, tile_n0, lane, kb0, kb1, acc_c, sh_warp, rows_valid);
             else
-                exl3_gemv_dot_tile_wmma16<bits, cb, 1>(A, lda, B, n_tiles, tile_n0, lane, kb0, kb1, acc_c, rows_valid);
+                exl3_gemv_dot_tile_wmma16<bits, cb, 1, 2>(A, lda, B, n_tiles, tile_n0, lane, kb0, kb1, acc_c, sh_warp, rows_valid);
         }
+        __syncthreads();
         const int row = lane & 15;
         #pragma unroll
         for (int t = 0; t < T; ++t)
