@@ -1,1 +1,1 @@
-__version__ = "1.7.6+rdna3.1"
+__version__ = "1.7.6+rdna3.2"
