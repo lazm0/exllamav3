@@ -3997,7 +3997,7 @@ def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
     if (
         ROCM and
         args.dim == 128 and
-        1 <= args.q_len <= 8 and
+        1 <= args.q_len <= 16 and
         args.causal and
         args.softcap == 0.0 and
         args.sinks is None and

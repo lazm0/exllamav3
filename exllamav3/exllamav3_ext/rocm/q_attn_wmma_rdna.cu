@@ -719,7 +719,8 @@ void q_attn_wmma_split_qm_kernel(
     int num_kv_heads,
     int page_size,
     float sm_scale,
-    int window_left
+    int window_left,
+    int q_len_total = Q_LEN
 )
 {
     constexpr int BLOCK_N  = 32;
@@ -733,6 +734,8 @@ void q_attn_wmma_split_qm_kernel(
     const int warp    = threadIdx.x >> 5;           // 0 .. 2*Q_LEN - 1
     const int half_id = (warp >= Q_LEN) ? 1 : 0;    // 0: tokens 0..15, 1: tokens 16..31
     const int qi      = warp - half_id * Q_LEN;     // 0 .. Q_LEN - 1
+    const int qi_g    = (int)blockIdx.z * Q_LEN + qi;
+    const bool qi_valid = (qi_g < q_len_total);
     const int lane    = threadIdx.x & 31;
     const int tid     = threadIdx.x;
 
@@ -740,14 +743,14 @@ void q_attn_wmma_split_qm_kernel(
     const int kv_head    = pid - batch * num_kv_heads;
     const int group_size = num_q_heads / num_kv_heads;
 
-    const int total_k_len = cache_seqlens[batch] + Q_LEN;
-    const int q_abs_0     = total_k_len - Q_LEN;
-    const int q_abs       = q_abs_0 + qi;
+    const int total_k_len = cache_seqlens[batch] + q_len_total;
+    const int q_abs_0     = total_k_len - q_len_total;
+    const int q_abs       = q_abs_0 + qi_g;
 
     int n_start, n_end;
     if (window_left >= 0)
     {
-        int w_lo = max(total_k_len - Q_LEN - window_left, 0);
+        int w_lo = max(total_k_len - q_len_total - window_left, 0);
         w_lo = (w_lo / BLOCK_N) * BLOCK_N;
         int span = max(total_k_len - w_lo, 0);
         int w_span = ((span + num_splits - 1) / num_splits + BLOCK_N - 1) / BLOCK_N * BLOCK_N;
@@ -760,12 +763,12 @@ void q_attn_wmma_split_qm_kernel(
         n_end = min(n_start + split_len, total_k_len);
     }
 
-    const int64_t ml_base = (((int64_t)pid * num_splits + split) * Q_LEN + qi) * group_size * 2;
-    const int64_t po_base = (((int64_t)pid * num_splits + split) * Q_LEN + qi) * group_size * 128;
+    const int64_t ml_base = (((int64_t)pid * num_splits + split) * q_len_total + qi_g) * group_size * 2;
+    const int64_t po_base = (((int64_t)pid * num_splits + split) * q_len_total + qi_g) * group_size * 128;
 
     if (n_start >= n_end)
     {
-        if (half_id == 0 && lane < group_size)
+        if (qi_valid && half_id == 0 && lane < group_size)
         {
             partial_ml[ml_base + lane * 2 + 0] = -INFINITY;
             partial_ml[ml_base + lane * 2 + 1] = 0.0f;
@@ -797,9 +800,9 @@ void q_attn_wmma_split_qm_kernel(
     for (int hh = 0; hh < 8; ++hh)
     {
         const int h = half_id * 8 + hh;
-        if (h < group_size)
+        if (qi_valid && h < group_size)
         {
-            const half* q_ptr = q + (((int64_t)batch * Q_LEN + qi) * num_q_heads + q_head_base + h) * 128;
+            const half* q_ptr = q + (((int64_t)batch * q_len_total + qi_g) * num_q_heads + q_head_base + h) * 128;
             rotate_q_head_to_lds(q_ptr, &sh_Q[qi][h][0], lane);
         }
         else
@@ -1071,7 +1074,7 @@ void q_attn_wmma_split_qm_kernel(
     float w1 = (m1 == -INFINITY || m_tot == -INFINITY) ? 0.0f : exp2f(m1 - m_tot);
     float w_self = (half_id == 0) ? w0 : w1;
 
-    if (half_id == 0 && lane < group_size)
+    if (qi_valid && half_id == 0 && lane < group_size)
     {
         float l_tot = sh_KV.merge.l[0][qi][row] * w0 + sh_KV.merge.l[1][qi][row] * w1;
         partial_ml[ml_base + row * 2 + 0] = m_tot;
@@ -1089,7 +1092,7 @@ void q_attn_wmma_split_qm_kernel(
                 sh_KV.merge.o[qi][row][(i << 1) + half_wave] = O_acc[dt][i] * w_self;
         }
         __syncthreads();
-        if (half_id == 0 && row < group_size)
+        if (qi_valid && half_id == 0 && row < group_size)
         {
             #pragma unroll
             for (int i = 0; i < 8; ++i)
@@ -1226,7 +1229,7 @@ static void launch_split_for_bits(
             fn<<<grid, 2 * QL * 32, 0, stream>>>(                                                           \
                 q_ptr, ck_ptr, cv_ptr, bt_ptr, seq_ptr, po_ptr, pml_ptr,                                    \
                 split_len, num_pages_per_seq, num_splits, ks_ptr, vs_ptr,                                   \
-                num_q_heads, num_kv_heads, page_size, sm_scale, window_left                                 \
+                num_q_heads, num_kv_heads, page_size, sm_scale, window_left, QL                             \
             );                                                                                              \
             kfn = (void*)fn;                                                                                \
         } while (0)
@@ -1251,7 +1254,19 @@ static void launch_split_for_bits(
         case 6: LAUNCH_QM(6); break;
         case 7: LAUNCH_QM(7); break;
         case 8: LAUNCH_QM(8); break;
-        default: TORCH_CHECK(false, "hip_q_attn_launch: unsupported q_len ", q_len);
+        default:
+        {
+            TORCH_CHECK(q_len >= 9 && q_len <= 16, "hip_q_attn_launch: unsupported q_len ", q_len);
+            dim3 grid2(bsz * num_kv_heads, splits_cap, 2);
+            auto fn = q_attn_wmma_split_qm_kernel<BITS, 8>;
+            fn<<<grid2, 16 * 32, 0, stream>>>(
+                q_ptr, ck_ptr, cv_ptr, bt_ptr, seq_ptr, po_ptr, pml_ptr,
+                split_len, num_pages_per_seq, num_splits, ks_ptr, vs_ptr,
+                num_q_heads, num_kv_heads, page_size, sm_scale, window_left, q_len
+            );
+            kfn = (void*)fn;
+            break;
+        }
     }
     #undef LAUNCH_QM
 
@@ -1297,7 +1312,7 @@ bool hip_q_attn_eligible(
     if (!hip_q_attn_enabled()) return false;
     if (head_dim != 128 || v_head_dim != 128) return false;
     if (k_bits != v_bits || (k_bits != 4 && k_bits != 8)) return false;
-    if (q_len < 1 || q_len > 8) return false;
+    if (q_len < 1 || q_len > 16) return false;
     if (num_kv_heads <= 0 || num_q_heads % num_kv_heads != 0) return false;
     int group_size = num_q_heads / num_kv_heads;
     if (group_size < 1 || group_size > 16) return false;
