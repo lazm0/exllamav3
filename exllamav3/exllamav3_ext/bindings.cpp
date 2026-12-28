@@ -53,6 +53,7 @@
 #include "cache/q_cache.cuh"
 #if defined(USE_ROCM)
 #include "rocm/q_attn_wmma_rdna.cuh"
+#include "rocm/quant/exl3_lmq_rdna.cuh"
 #endif
 
 #include "histogram.cuh"
@@ -413,6 +414,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("dflash2_dynconv", &dflash2_dynconv, "dflash2_dynconv");
     m.def("dflash2_selector_walk", &dflash2_selector_walk, "dflash2_selector_walk");
     m.def("dflash2_topk", &dflash2_topk, "dflash2_topk");
+    m.def("dflash2_tree_build", &dflash2_tree_build, "dflash2_tree_build");
     m.def("cache_rotate", &cache_rotate, "cache_rotate");
     m.def("dspark_write_rows", &dspark_write_rows, "dspark_write_rows");
     m.def("paged_kv_cache_update", &paged_kv_cache_update, "paged_kv_cache_update");
@@ -434,6 +436,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("sm_scale") = 0.08838834764831845f,
           py::arg("window_left") = -1, py::arg("num_splits") = 0,
           py::arg("max_kv_len") = 0);
+    m.def("hip_q_attn_set_tree", &hip_q_attn_set_tree, "hip_q_attn_set_tree",
+          py::arg("depth"), py::arg("mask"));
+    m.def("hip_q_attn_clear_tree", &hip_q_attn_clear_tree, "hip_q_attn_clear_tree",
+          py::arg("device_index") = -1);
+    m.def("hip_kv_compact_quant", &hip_kv_compact_quant, "hip_kv_compact_quant");
+    m.def("hip_kv_compact_fp16", &hip_kv_compact_fp16, "hip_kv_compact_fp16");
+    m.def("hip_kv_compact_paged_fp16", &hip_kv_compact_paged_fp16, "hip_kv_compact_paged_fp16");
+    m.def("exl3_lmq_build", &exl3_lmq_build, "exl3_lmq_build");
+    m.def("exl3_lmq_screen_rescore_topk", &exl3_lmq_screen_rescore_topk, "exl3_lmq_screen_rescore_topk");
 #endif
     m.def("dequant_cache_cont", &dequant_cache_cont, "dequant_cache_cont");
     m.def("quant_cache_paged", &quant_cache_paged, "quant_cache_paged");

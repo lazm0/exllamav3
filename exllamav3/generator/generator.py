@@ -475,6 +475,9 @@ class Generator:
         self.dflash_draft = self.draft_model is not None and self.draft_model.caps.get("dflash_draft", False)
         self.mtp_draft = self.draft_model is not None and self.draft_model.caps.get("mtp_draft", False)
         self._mtp_stepped = False
+        self._dflash_tree_round = None
+        self._tree_kv_meta = None
+        self._tree_model_eligible = None
 
         # Confidence-calibrated draft truncation (draft model + dynamic draft, any mode). For
         # DFlash the fixed-size drafted block is truncated before verification; for AR draft
@@ -1477,14 +1480,170 @@ class Generator:
         return self.draft_ids_pinned[:, :window]
 
 
+    def _check_tree_model_eligible(self) -> bool:
+        """Whether the loaded target model + cache support native HIP tree verification across
+        every attention layer (global quantized/fp16 + sliding-window fp16)."""
+        if self._tree_model_eligible is not None:
+            return self._tree_model_eligible
+        if (
+            self.model.loaded_tp
+            or not self.dflash_draft
+            or not hasattr(self.draft_model, "selector")
+            or not hasattr(ext, "hip_q_attn_set_tree")
+            or not ext.hip_q_attn_enabled()
+        ):
+            self._tree_model_eligible = False
+            return False
+        from ..modules import Attention, SlidingAttention
+        from ..cache import CacheLayer_quant, CacheLayer_fp16
+        for m in self.model.modules:
+            attn = getattr(m, "attn", m)
+            if not isinstance(attn, (Attention, SlidingAttention)):
+                continue
+            if attn.head_dim != 128 or getattr(attn, "v_head_dim", attn.head_dim) != 128:
+                self._tree_model_eligible = False
+                return False
+            if attn.num_q_heads % attn.num_kv_heads != 0 or (attn.num_q_heads // attn.num_kv_heads) > 16:
+                self._tree_model_eligible = False
+                return False
+            if getattr(attn, "logit_softcapping", 0.0) != 0.0:
+                self._tree_model_eligible = False
+                return False
+            if getattr(attn, "headwise_gate", False) or getattr(attn, "sinks", None) is not None:
+                self._tree_model_eligible = False
+                return False
+            if getattr(attn, "qsa_indexer", None) is not None or getattr(attn, "k_conv", None) is not None or getattr(attn, "rel_bias", None) is not None:
+                self._tree_model_eligible = False
+                return False
+            if getattr(attn, "window_right", 0) > 0:
+                self._tree_model_eligible = False
+                return False
+            if isinstance(attn, Attention):
+                layers_map = getattr(self.cache, "layers", {})
+                if isinstance(layers_map, dict):
+                    layer = layers_map.get((attn.layer_idx, 0), layers_map.get(attn.layer_idx))
+                else:
+                    layer = layers_map[attn.layer_idx] if attn.layer_idx < len(layers_map) else None
+                if isinstance(layer, CacheLayer_quant):
+                    if layer.compand_a != 0.0 or layer.k_bits != layer.v_bits or layer.k_bits not in (4, 8):
+                        self._tree_model_eligible = False
+                        return False
+                elif not isinstance(layer, CacheLayer_fp16):
+                    self._tree_model_eligible = False
+                    return False
+        self._tree_model_eligible = True
+        return True
+
+    def _get_tree_kv_meta(self):
+        """Cache per-device KV pointer arrays for one-launch batched KV compaction."""
+        if self._tree_kv_meta is not None:
+            return self._tree_kv_meta
+        from ..cache import CacheLayer_quant, CacheLayer_fp16
+        from ..modules.sliding_attn import SWALayerState
+        quant_groups = {}
+        paged_fp16_groups = {}
+        layers_raw = getattr(self.cache, "layers", {})
+        layers_iter = layers_raw.values() if isinstance(layers_raw, dict) else layers_raw
+        for layer in layers_iter:
+            if layer is None or layer.device is None:
+                continue
+            dev = torch.device(layer.device)
+            if isinstance(layer, CacheLayer_quant) and layer.qk is not None:
+                key = (dev, int(layer.qk.size(2)), int(layer.qv.size(2)), int(layer.sk.size(2)))
+                quant_groups.setdefault(key, [[], [], [], []])
+                quant_groups[key][0].append(layer.qk.data_ptr())
+                quant_groups[key][1].append(layer.qv.data_ptr())
+                quant_groups[key][2].append(layer.sk.data_ptr())
+                quant_groups[key][3].append(layer.sv.data_ptr())
+            elif isinstance(layer, CacheLayer_fp16) and layer.k is not None:
+                row_elems = int(layer.k.size(2)) * int(layer.k.size(3))
+                key = (dev, row_elems)
+                paged_fp16_groups.setdefault(key, [[], []])
+                paged_fp16_groups[key][0].append(layer.k.data_ptr())
+                paged_fp16_groups[key][1].append(layer.v.data_ptr())
+        swa_groups = {}
+        if hasattr(self.cache, "get_all_recurrent_layers"):
+            for rsl in self.cache.get_all_recurrent_layers().values():
+                if isinstance(rsl, SWALayerState) and rsl.device is not None:
+                    dev = torch.device(rsl.device)
+                    k_st, v_st = rsl.get_state_tensors()
+                    kv_state_size = int(k_st.size(1))
+                    row_elems = int(k_st.size(2)) * int(k_st.size(3))
+                    key = (dev, kv_state_size, row_elems)
+                    swa_groups.setdefault(key, [[], []])
+                    swa_groups[key][0].append(k_st.data_ptr())
+                    swa_groups[key][1].append(v_st.data_ptr())
+        meta = {
+            "quant": [
+                (
+                    dev, kw, vw, se,
+                    torch.tensor(lists[0], dtype = torch.int64, device = dev),
+                    torch.tensor(lists[1], dtype = torch.int64, device = dev),
+                    torch.tensor(lists[2], dtype = torch.int64, device = dev),
+                    torch.tensor(lists[3], dtype = torch.int64, device = dev),
+                )
+                for (dev, kw, vw, se), lists in quant_groups.items()
+            ],
+            "paged_fp16": [
+                (
+                    dev, row_elems,
+                    torch.tensor(lists[0], dtype = torch.int64, device = dev),
+                    torch.tensor(lists[1], dtype = torch.int64, device = dev),
+                )
+                for (dev, row_elems), lists in paged_fp16_groups.items()
+            ],
+            "swa": [
+                (
+                    dev, kv_state_size, row_elems,
+                    torch.tensor(lists[0], dtype = torch.int64, device = dev),
+                    torch.tensor(lists[1], dtype = torch.int64, device = dev),
+                )
+                for (dev, kv_state_size, row_elems), lists in swa_groups.items()
+            ],
+        }
+        self._tree_kv_meta = meta
+        return meta
+
+    def _compact_target_kv_tree(self, seq, p0: int, path_list: list[int], block_index_host: torch.Tensor, batch_states):
+        """Compact target KV cache (global + SWA) along strictly ascending tree path [0, n_1, ..., n_{L-1}]."""
+        if not any(path_list[i] != i for i in range(len(path_list))):
+            return
+        meta = self._get_tree_kv_meta()
+        path_by_dev = {}
+        bt_by_dev = {}
+        def get_path(dev):
+            t = path_by_dev.get(dev)
+            if t is None:
+                t = torch.tensor(path_list, dtype = torch.int32, device = dev)
+                path_by_dev[dev] = t
+            return t
+        def get_bt(dev):
+            t = bt_by_dev.get(dev)
+            if t is None:
+                t = block_index_host[0].to(dev, non_blocking = block_index_host.is_pinned()).contiguous()
+                bt_by_dev[dev] = t
+            return t
+        for dev, kw, vw, se, qk_p, qv_p, sk_p, sv_p in meta["quant"]:
+            ext.hip_kv_compact_quant(qk_p, qv_p, sk_p, sv_p, get_bt(dev), p0, get_path(dev), PAGE_SIZE, kw, vw, se)
+        for dev, row_elems, k_p, v_p in meta["paged_fp16"]:
+            ext.hip_kv_compact_paged_fp16(k_p, v_p, get_bt(dev), p0, get_path(dev), PAGE_SIZE, row_elems)
+        if batch_states is not None and meta["swa"]:
+            rs = batch_states[0]
+            swa_base = p0 - rs.window_beg
+            assert swa_base >= 0, f"SWA tree compaction base out of range: p0={p0}, window_beg={rs.window_beg}"
+            for dev, kv_state_size, row_elems, k_p, v_p in meta["swa"]:
+                ext.hip_kv_compact_fp16(k_p, v_p, rs.slot, kv_state_size, swa_base, get_path(dev), row_elems)
+
     # TODO: Refactor, share code with other draft fns
     def iterate_draftmodel_dflash_gen(self, results: list, window: int):
 
         self._draft_conf_round = None
+        self._dflash_tree_round = None
 
         # Get shape of active batch
         batch_size = 0
         max_seq_len = 0
+        active_job = None
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
             max_seq_len = max(
@@ -1492,9 +1651,50 @@ class Generator:
                 job.get_max_seq_len() + window + 1,
                 job.get_max_seq_len() + self.draft_model.config.block_size + 1
             )
+            active_job = job
             batch_size += 1
         if batch_size == 0:
             return None
+
+        # Opt-in 16-node best-first speculative tree (EXL3_DFLASH2_TREE=1)
+        tree_cfg = None
+        if os.environ.get("EXL3_DFLASH2_TREE", "0") != "0" and batch_size == 1 and self._check_tree_model_eligible():
+            job = active_job
+            if len(job.sequences) == 1:
+                seq = job.sequences[0]
+                is_greedy = getattr(job.sampler, "is_greedy", False)
+                can_sample_dist = (not is_greedy) and hasattr(job.sampler, "supports_tree_distribution") and job.sampler.supports_tree_distribution()
+                tree_width = min(
+                    int(os.environ.get("EXL3_DFLASH2_TREE_WIDTH", "16")),
+                    window + 1,
+                    self.draft_model.config.block_size,
+                    16,
+                )
+                if (
+                    tree_width >= 2
+                    and (is_greedy or can_sample_dist)
+                    and len(seq.sequence_ids) - seq.kv_position == 1
+                    and job.new_tokens >= max(1, job.min_new_tokens)
+                    and job.checkpoint is None
+                    and job.forced_ids is None
+                    and not any(f.is_active or f.trigger_token is not None for f in job.filters)
+                    and not job.alt_rope_offset
+                    and job.alt_rope_freqs is None
+                    and not job.return_probs
+                    and job.return_top_tokens <= 0
+                ):
+                    q_beta = 0.0 if is_greedy else float(os.environ.get("EXL3_DFLASH2_TREE_QBETA", "9.0"))
+                    tree_seed = 0
+                    if q_beta > 0.0:
+                        tree_seed = (job.rng.randint(0, (1 << 31) - 1) << 32) | job.rng.randint(0, (1 << 32) - 1)
+                    tree_cfg = {
+                        "width": tree_width,
+                        "beta": float(os.environ.get("EXL3_DFLASH2_TREE_BETA", "4.0")),
+                        "beta_slope": float(os.environ.get("EXL3_DFLASH2_TREE_BETA_SLOPE", "0.0")),
+                        "q_beta": q_beta,
+                        "seed": tree_seed,
+                        "linear": os.environ.get("EXL3_DFLASH2_TREE_LINEAR", "0") != "0",
+                    }
 
         # The diffusion drafter always runs at its fixed block size; the row ceiling and the dynamic
         # window only truncate the verified part of the drafted block
@@ -1539,14 +1739,23 @@ class Generator:
         }
         if self.draft_recurrent:
             params["recurrent_states"] = [job.recurrent_state.draft for job in self.active_jobs if job.is_prefill_done()]
-        if self.draft_calibrator is not None:
+        if self.draft_calibrator is not None and tree_cfg is None:
             params["export_draft_conf"] = True
+        if tree_cfg is not None:
+            params["dflash2_tree"] = tree_cfg
         params["sparse_head"] = self._sparse_flag
         out_state = self.draft_model.forward(
             input_ids = batch_ids,
             params = params,
         )
         new_ids = self.draft_model.sample_from_state(out_state, params)
+
+        tree_out = params.get("dflash2_tree_out")
+        if tree_out is not None:
+            w_tree = tree_out["width"] - 1
+            self._dflash_tree_round = tree_out
+            self.draft_ids_pinned[:1, :w_tree].copy_(new_ids[:1, 1:1 + w_tree])
+            return self.draft_ids_pinned[:, :w_tree]
 
         # Draft models with a confidence head cap the usable draft length per round;
         # 0 means no draft position cleared the threshold, so skip drafting entirely
@@ -1800,8 +2009,12 @@ class Generator:
             # A qualifying row: a match of at least H tokens, H tokens following it, and no disagreement with
             # the regular drafter over the positions it covers
             ok = matched >= H and long.shape[-1] == H
-            if ok and short is not None and short.shape[-1] and not torch.equal(long[:, :short.shape[-1]], short):
-                ok = False
+            if ok and short is not None and short.shape[-1]:
+                if self._dflash_tree_round is not None:
+                    if long[0, 0].item() != short[0, 0].item():
+                        ok = False
+                elif not torch.equal(long[:, :short.shape[-1]], short):
+                    ok = False
             fire = fire or ok
             rows.append((ok, short, long))
         if not fire:
@@ -1823,6 +2036,7 @@ class Generator:
             out[i, fill.shape[-1] :] = fill[-1]
         # The regular drafter's confidence record no longer describes the verified window
         self._draft_conf_round = None
+        self._dflash_tree_round = None
         self.hybrid_rounds += 1
         return out
 
@@ -2044,6 +2258,11 @@ class Generator:
 
         # Get logit batch from model. Forward writes new K/V entries into the cache for the supplied positions and
         # returns logits for either one target token or a target-plus-draft verification window.
+        tree_round = self._dflash_tree_round
+        self._dflash_tree_round = None
+        if tree_round is not None and (batch_size != 1 or draft_tokens is None or batch_ids.shape[1] != tree_round["width"]):
+            tree_round = None
+
         params = {
             "attn_mode": "flash_attn",
             "block_table": block_index,
@@ -2051,7 +2270,7 @@ class Generator:
             "cache_seqlens": cache_seqlens,
             "recurrent_states": batch_states,
             "indexed_embeddings": active_embeddings,
-            "positions": positions,
+            "positions": None if tree_round is not None else positions,
             "recurrent_history": draft_tokens is not None,
             "pinned_staging": True,
         }
@@ -2060,10 +2279,25 @@ class Generator:
             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
-        batch_logits = self.model.forward(
-            input_ids = batch_ids,
-            params = params,
-        )
+
+        if tree_round is not None:
+            t_depth = tree_round["depth"]
+            t_mask = tree_round["mask"]
+            t_pos_ids = (t_depth + int(seq_kvp[0])).unsqueeze(0).contiguous()
+            params["position_ids"] = t_pos_ids
+            ext.hip_q_attn_set_tree(t_depth, t_mask)
+            try:
+                batch_logits = self.model.forward(
+                    input_ids = batch_ids,
+                    params = params,
+                )
+            finally:
+                ext.hip_q_attn_clear_tree(t_depth.device.index)
+        else:
+            batch_logits = self.model.forward(
+                input_ids = batch_ids,
+                params = params,
+            )
 
         # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
         # references to recurrent state objects past this iteration.
@@ -2126,13 +2360,198 @@ class Generator:
                     r -= rp
             return num_rejected
 
+        # Speculative tree verification (bsz == 1, EXL3_DFLASH2_TREE=1): walk accepted path
+        # through tree (greedy argmax or lossless multi-round rejection sampling), compact
+        # target KV cache + page.sequence along the accepted path, then emit tokens via receive_sample.
+        tree_accepted_path = None
+        if tree_round is not None:
+            job = batch_jobs[0]
+            seq = job.sequences[0]
+            p0 = seq_kvp[0]
+            W = batch_logits.shape[1]
+            job_logits = batch_logits[0:1, :, :]
+            is_greedy = getattr(job.sampler, "is_greedy", False)
+
+            t_toks = tree_round["toks"].cpu().tolist()
+            t_depth = tree_round["depth"].cpu().tolist()
+            t_parent = tree_round["parent"].cpu().tolist()
+            t_pick = tree_round["pick"].cpu().tolist()
+
+            # Build children adjacency list per node in node-index order
+            children = [[] for _ in range(W)]
+            for m in range(1, W):
+                p_idx = t_parent[m]
+                if 0 <= p_idx < W:
+                    children[p_idx].append(m)
+
+            path = []
+            emitted_tokens = []
+            if is_greedy:
+                # Single batched argmax over all W tree nodes + one sync
+                pred_all = job.sampler.forward(job_logits, None, 0, self.tokenizer).view(W).cpu().tolist()
+                cur = 0
+                while True:
+                    path.append(cur)
+                    tok = pred_all[cur]
+                    emitted_tokens.append(torch.tensor([[tok]], dtype = torch.long))
+                    k_step = len(path) - 1
+                    # Stop if stop token, max_new_tokens, or stash boundary
+                    cp_boundary = (batch_states is not None) and ((p0 + k_step + 1) % PAGE_SIZE == 0)
+                    if (
+                        tok in job.stop_tokens
+                        or (job.new_tokens + len(emitted_tokens)) >= job.max_new_tokens
+                        or cp_boundary
+                    ):
+                        break
+                    nxt = -1
+                    for m in children[cur]:
+                        if t_toks[m] == tok:
+                            nxt = m
+                            break
+                    if nxt < 0:
+                        break
+                    cur = nxt
+            else:
+                # Lossless multi-round rejection sampling along without-replacement tree children
+                t_q_weights = tree_round["q_weights"].cpu().tolist()
+                t_cands_gpu = tree_round["cands"]
+                t_cands_cpu = t_cands_gpu.cpu().tolist()
+                cur_past_ids = job.current_device_ids
+                cur = 0
+                while True:
+                    path.append(cur)
+                    d = t_depth[cur]
+                    p_dist = job.sampler.compute_distribution(
+                        job_logits[:, cur:cur + 1, :],
+                        cur_past_ids,
+                        self.tokenizer,
+                        job.device_logit_mask,
+                    )
+                    nxt = -1
+                    chosen_tok = None
+                    ch_list = children[cur]
+                    if ch_list:
+                        cands_d_gpu = t_cands_gpu[d]
+                        cands_d_cpu = t_cands_cpu[d]
+                        k_c = len(cands_d_cpu)
+                        p_cands = p_dist.index_select(0, cands_d_gpu).cpu().tolist()
+                        q_rem = list(t_q_weights[cur])
+                        mass = 1.0
+                        rejected_any = False
+                        for m in ch_list:
+                            z = sum(q_rem)
+                            if z <= 0.0:
+                                break
+                            x = t_pick[m]
+                            qx = q_rem[x]
+                            px = p_cands[x]
+                            if job.rng.random() * mass * qx < px * z:
+                                chosen_tok = t_toks[m]
+                                nxt = m
+                                break
+                            # Reject child m: update residual p = max(0, p - mass * q / z) on candidates
+                            rejected_any = True
+                            delta_mass = 0.0
+                            scale_q = mass / z
+                            for ci in range(k_c):
+                                old_p = p_cands[ci]
+                                new_p = old_p - scale_q * q_rem[ci]
+                                if new_p < 0.0:
+                                    new_p = 0.0
+                                p_cands[ci] = new_p
+                                delta_mass += (old_p - new_p)
+                            mass -= delta_mass
+                            if mass <= 1e-12:
+                                chosen_tok = t_toks[m]
+                                nxt = m
+                                break
+                            q_rem[x] = 0.0
+                        if nxt < 0 and rejected_any:
+                            p_dist.index_copy_(0, cands_d_gpu, torch.tensor(p_cands, dtype = torch.float, device = p_dist.device))
+                    if nxt < 0:
+                        # Sample bonus token from residual distribution p_dist via Gumbel-max
+                        rand_u32 = job.rng.randint(0, (1 << 32) - 1)
+                        g_buf = torch.empty_like(p_dist)
+                        ext.gumbel_noise_log(p_dist.unsqueeze(0), g_buf.unsqueeze(0), rand_u32)
+                        chosen_tok = int(torch.argmax(g_buf).item())
+
+                    emitted_tokens.append(torch.tensor([[chosen_tok]], dtype = torch.long))
+                    k_step = len(path) - 1
+                    cp_boundary = (batch_states is not None) and ((p0 + k_step + 1) % PAGE_SIZE == 0)
+                    if (
+                        nxt < 0
+                        or chosen_tok in job.stop_tokens
+                        or (job.new_tokens + len(emitted_tokens)) >= job.max_new_tokens
+                        or cp_boundary
+                    ):
+                        break
+                    if job.sampler.reqs_past_ids and cur_past_ids is not None:
+                        tok_dev = torch.tensor([[chosen_tok]], dtype = cur_past_ids.dtype, device = cur_past_ids.device)
+                        cur_past_ids = torch.cat((cur_past_ids, tok_dev), dim = -1)
+                    cur = nxt
+
+            L = len(path)
+            # 1. Compact target KV cache (global + SWA) along accepted path before receive_sample
+            self._compact_target_kv_tree(seq, p0, path, block_index, batch_states)
+
+            # 2. Repair page.sequence entries for positions p0 .. p0 + L - 1 to match accepted path
+            for k_i in range(L):
+                pos_k = p0 + k_i
+                page = seq.allocated_pages[pos_k // PAGE_SIZE]
+                page.sequence[0, pos_k % PAGE_SIZE] = t_toks[path[k_i]]
+
+            # 3. Emit accepted tokens + bonus through standard job.receive_sample
+            accepted_length = 1
+            rejected = 0
+            sampled_token = emitted_tokens[0]
+            for k_i in range(L):
+                node_idx = path[k_i]
+                token_logits = job_logits[:, node_idx:node_idx + 1, :]
+                eos, sampled_token, rq = job.receive_sample(
+                    token_logits,
+                    emitted_tokens[k_i],
+                    None,
+                    None,
+                    None,
+                    results,
+                )
+                if len(job.sequences) == 1 and rq:
+                    rejected = reject_remainder(job, 0, k_i, batch_states)
+                    requeuing_jobs.append(job)
+                    break
+                if eos:
+                    num_unresolved = W - 1 - k_i
+                    if num_unresolved:
+                        job.rejected_draft_tokens += num_unresolved
+                        for r_ in reversed(results):
+                            if r_.get("eos") and r_["job"] is job:
+                                if "rejected_draft_tokens" in r_:
+                                    r_["rejected_draft_tokens"] = job.rejected_draft_tokens
+                                break
+                    completed_jobs.append(job)
+                    break
+                if job.checkpoint_rewound:
+                    job.checkpoint_rewound = False
+                    rewound_jobs.add(id(job))
+                    job.rejected_draft_tokens += W - 1 - k_i
+                    rejected = -1
+                    break
+                if k_i < L - 1:
+                    job.accepted_draft_tokens += 1
+                    accepted_length += 1
+                else:
+                    rejected = reject_remainder(job, 0, k_i, batch_states)
+
+            if batch_states and rejected == 0:
+                batch_states[0].rewind(0)
+            if rejected != -1 and self.record_draft_stats:
+                job.draft_stats.append((job.new_tokens, W - 1, accepted_length - 1))
+            self.model.prefetch_tokens([sampled_token.item()])
+            accepted_lengths.append(accepted_length)
+            tree_accepted_path = path[:accepted_length]
+
         # Without a draft, each job samples exactly one independent token, so all sampler chains
-        # are launched first and the results collected in a second pass: the first collect
-        # absorbs the whole GPU tail and the remaining reads are cheap, instead of one full
-        # launch-to-readback round trip per job. Sampler launch order (and with it each job's
-        # RNG draw) matches the serial loop exactly. Per-job constraints (filters, penalties)
-        # are unaffected because no job's token depends on another job's result.
-        if draft_tokens is None and batch_logits.shape[1] == 1:
+        elif draft_tokens is None and batch_logits.shape[1] == 1:
             # Single-token results stage through one pinned buffer and one synchronize, so the
             # batch pays one launch-to-readback round trip instead of one per job
             pinned = self.sample_pinned
@@ -2475,6 +2894,9 @@ class Generator:
                 "cache_seqlens": p_cache_seqlens,
             }
             lengths = accepted_lengths
+            if tree_accepted_path is not None and p_export_states is not None:
+                idx_t = torch.tensor(tree_accepted_path, dtype = torch.long, device = p_export_states[0].device)
+                p_export_states = [t.index_select(1, idx_t) for t in p_export_states]
             if self.draft_recurrent:
                 # A row whose pair a checkpoint rewind replaced gets its window from the replay
                 # prefill instead; its length 0 skips the write (and the rollback)

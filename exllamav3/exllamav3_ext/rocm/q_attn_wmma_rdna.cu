@@ -60,6 +60,53 @@ static bool hip_q_attn_is_gfx11(int device)
 constexpr float kInvSqrt32 = 0.17677669529663688110f;
 constexpr float kLog2E     = 1.44269504088896340736f;
 
+struct alignas(64) HipTreeMeta {
+    int32_t  enabled;
+    int32_t  width;
+    int32_t  depth[16];
+    uint32_t mask[16];
+};
+
+static HipTreeMeta* get_hip_tree_meta(int device)
+{
+    static HipTreeMeta* ptrs[64] = {};
+    if (device < 0 || device >= 64) return nullptr;
+    if (!ptrs[device])
+    {
+        c10::cuda::CUDAGuard guard(device);
+        HipTreeMeta* p = nullptr;
+        cuda_check(cudaMalloc(&p, sizeof(HipTreeMeta)));
+        cuda_check(cudaMemset(p, 0, sizeof(HipTreeMeta)));
+        ptrs[device] = p;
+    }
+    return ptrs[device];
+}
+
+__global__ void hip_q_attn_set_tree_kernel(
+    HipTreeMeta* __restrict__ meta,
+    const int32_t* __restrict__ depth,
+    const int32_t* __restrict__ mask,
+    int W
+)
+{
+    int i = threadIdx.x;
+    if (i < 16)
+    {
+        meta->depth[i] = (i < W) ? depth[i] : i;
+        meta->mask[i]  = (i < W) ? (uint32_t)mask[i] : 0u;
+    }
+    if (i == 0)
+    {
+        meta->width   = W;
+        meta->enabled = 1;
+    }
+}
+
+__global__ void hip_q_attn_clear_tree_kernel(HipTreeMeta* __restrict__ meta)
+{
+    meta->enabled = 0;
+}
+
 __device__ __forceinline__ half2 make_half2_u32(uint32_t u)
 {
     half2 h;
@@ -235,7 +282,10 @@ __device__ __forceinline__ void online_softmax_and_pack_p(
     int q_abs,
     int window_left,
     float scale_log2e,
-    int lane
+    int lane,
+    int q_abs_0 = 0,
+    bool tree_on = false,
+    uint32_t q_tree_mask = 0u
 )
 {
     const int half_wave = lane >> 4;
@@ -246,9 +296,25 @@ __device__ __forceinline__ void online_softmax_and_pack_p(
     for (int i = 0; i < 8; ++i)
     {
         int tok = n_base + (i << 1) + half_wave;
-        bool valid = (tok < n_end) && (tok <= q_abs);
-        if (window_left >= 0)
-            valid = valid && (tok >= q_abs - window_left);
+        bool valid;
+        if (!tree_on)
+        {
+            valid = (tok < n_end) && (tok <= q_abs);
+            if (window_left >= 0)
+                valid = valid && (tok >= q_abs - window_left);
+        }
+        else
+        {
+            if (tok < q_abs_0)
+            {
+                valid = (window_left < 0) || (tok >= q_abs - window_left);
+            }
+            else
+            {
+                int j = tok - q_abs_0;
+                valid = (tok < n_end) && (j < 16) && (((q_tree_mask >> j) & 1u) != 0u);
+            }
+        }
         float sv = valid ? (S[i] * scale_log2e) : -INFINITY;
         s_val[i] = sv;
         rmax = fmaxf(rmax, sv);
@@ -340,6 +406,29 @@ __device__ __forceinline__ void store_q8_raw_to_shv(
     sh_v[dt][doff + 2][tl] = __high2half(r[0]);
     sh_v[dt][doff + 1][tl] = __low2half(r[1]);
     sh_v[dt][doff + 3][tl] = __high2half(r[1]);
+}
+
+// Helper: store 8 contiguous FP16 values (uint4) into transposed sh_V[dt][doff..doff+7][tl]
+__device__ __forceinline__ void store_fp16_u4_to_shv(
+    half (&sh_v)[8][16][24],
+    int dt,
+    int doff,
+    int tl,
+    uint4 gw
+)
+{
+    half2 h0 = make_half2_u32(gw.x);
+    half2 h1 = make_half2_u32(gw.y);
+    half2 h2 = make_half2_u32(gw.z);
+    half2 h3 = make_half2_u32(gw.w);
+    sh_v[dt][doff + 0][tl] = __low2half(h0);
+    sh_v[dt][doff + 1][tl] = __high2half(h0);
+    sh_v[dt][doff + 2][tl] = __low2half(h1);
+    sh_v[dt][doff + 3][tl] = __high2half(h1);
+    sh_v[dt][doff + 4][tl] = __low2half(h2);
+    sh_v[dt][doff + 5][tl] = __high2half(h2);
+    sh_v[dt][doff + 6][tl] = __low2half(h3);
+    sh_v[dt][doff + 7][tl] = __high2half(h3);
 }
 
 // =============================================================================
@@ -440,7 +529,10 @@ void q_attn_wmma_split_q1_kernel(
         if (h < group_size)
         {
             const half* q_ptr = q + ((int64_t)batch * num_q_heads + q_head_base + h) * 128;
-            rotate_q_head_to_lds(q_ptr, &sh_Q[h][0], lane);
+            if constexpr (BITS == 16)
+                reinterpret_cast<uint2*>(&sh_Q[h][lane * 4])[0] = reinterpret_cast<const uint2*>(q_ptr)[lane];
+            else
+                rotate_q_head_to_lds(q_ptr, &sh_Q[h][0], lane);
         }
         else
         {
@@ -516,7 +608,7 @@ void q_attn_wmma_split_q1_kernel(
             }
 #endif
         }
-        else // BITS == 8
+        else if constexpr (BITS == 8)
         {
 #if !RDNA_WMMA_GFX12
             #pragma unroll
@@ -557,6 +649,38 @@ void q_attn_wmma_split_q1_kernel(
             }
 #endif
         }
+        else // BITS == 16 (native FP16 paged KV cache)
+        {
+#if !RDNA_WMMA_GFX12
+            #pragma unroll
+            for (int g = 0; g < 4; ++g)
+            {
+                WmmaFragB kf0, kf1;
+                if (tok_valid)
+                {
+                    const int64_t r = base_row + tok_local;
+                    const uint4* kp = reinterpret_cast<const uint4*>(&cache_k[r * row_words + kv_base_words + g * 16]);
+                    uint4* p0 = reinterpret_cast<uint4*>(&kf0.data);
+                    uint4* p1 = reinterpret_cast<uint4*>(&kf1.data);
+                    p0[0] = kp[0];
+                    p0[1] = kp[1];
+                    p1[0] = kp[2];
+                    p1[1] = kp[3];
+                }
+                else
+                {
+                    kf0.clear();
+                    kf1.clear();
+                }
+
+                WmmaFragA qf0, qf1;
+                load_frag_a_16b(qf0, &sh_Q[lane & 15][(2 * g) * 16]);
+                rdna_wmma::mma_sync(S, qf0, kf0);
+                load_frag_a_16b(qf1, &sh_Q[lane & 15][(2 * g + 1) * 16]);
+                rdna_wmma::mma_sync(S, qf1, kf1);
+            }
+#endif
+        }
 
         // 2. Online softmax + pack P into WmmaFragA
         WmmaFragA p_frag;
@@ -575,31 +699,42 @@ void q_attn_wmma_split_q1_kernel(
             if (n_tok + tl < n_end)
             {
                 const int64_t r = base_row + tl;
-                half2 scale_h2 = __half2half2(v_scales[r * gpt + kv_base_scales + g]);
-
-                if constexpr (BITS == 4)
+                if constexpr (BITS == 16)
                 {
-                    uint4 gw = *reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + g * 4]);
-                    half2 raw[4];
-                    dequant_q4_word_raw_h2(gw.x, scale_h2, raw); store_q4_raw_to_shv(sh_u.v[warp], dt0, 0, tl, raw);
-                    dequant_q4_word_raw_h2(gw.y, scale_h2, raw); store_q4_raw_to_shv(sh_u.v[warp], dt0, 8, tl, raw);
-                    dequant_q4_word_raw_h2(gw.z, scale_h2, raw); store_q4_raw_to_shv(sh_u.v[warp], dt1, 0, tl, raw);
-                    dequant_q4_word_raw_h2(gw.w, scale_h2, raw); store_q4_raw_to_shv(sh_u.v[warp], dt1, 8, tl, raw);
+                    const uint4* vp = reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + g * 16]);
+                    store_fp16_u4_to_shv(sh_u.v[warp], dt0, 0, tl, vp[0]);
+                    store_fp16_u4_to_shv(sh_u.v[warp], dt0, 8, tl, vp[1]);
+                    store_fp16_u4_to_shv(sh_u.v[warp], dt1, 0, tl, vp[2]);
+                    store_fp16_u4_to_shv(sh_u.v[warp], dt1, 8, tl, vp[3]);
                 }
                 else
                 {
-                    const uint4* vp = reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + g * 8]);
-                    uint4 gw0 = vp[0];
-                    uint4 gw1 = vp[1];
-                    half2 raw[2];
-                    dequant_q8_word_raw_h2(gw0.x, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt0,  0, tl, raw);
-                    dequant_q8_word_raw_h2(gw0.y, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt0,  4, tl, raw);
-                    dequant_q8_word_raw_h2(gw0.z, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt0,  8, tl, raw);
-                    dequant_q8_word_raw_h2(gw0.w, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt0, 12, tl, raw);
-                    dequant_q8_word_raw_h2(gw1.x, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt1,  0, tl, raw);
-                    dequant_q8_word_raw_h2(gw1.y, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt1,  4, tl, raw);
-                    dequant_q8_word_raw_h2(gw1.z, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt1,  8, tl, raw);
-                    dequant_q8_word_raw_h2(gw1.w, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt1, 12, tl, raw);
+                    half2 scale_h2 = __half2half2(v_scales[r * gpt + kv_base_scales + g]);
+
+                    if constexpr (BITS == 4)
+                    {
+                        uint4 gw = *reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + g * 4]);
+                        half2 raw[4];
+                        dequant_q4_word_raw_h2(gw.x, scale_h2, raw); store_q4_raw_to_shv(sh_u.v[warp], dt0, 0, tl, raw);
+                        dequant_q4_word_raw_h2(gw.y, scale_h2, raw); store_q4_raw_to_shv(sh_u.v[warp], dt0, 8, tl, raw);
+                        dequant_q4_word_raw_h2(gw.z, scale_h2, raw); store_q4_raw_to_shv(sh_u.v[warp], dt1, 0, tl, raw);
+                        dequant_q4_word_raw_h2(gw.w, scale_h2, raw); store_q4_raw_to_shv(sh_u.v[warp], dt1, 8, tl, raw);
+                    }
+                    else
+                    {
+                        const uint4* vp = reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + g * 8]);
+                        uint4 gw0 = vp[0];
+                        uint4 gw1 = vp[1];
+                        half2 raw[2];
+                        dequant_q8_word_raw_h2(gw0.x, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt0,  0, tl, raw);
+                        dequant_q8_word_raw_h2(gw0.y, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt0,  4, tl, raw);
+                        dequant_q8_word_raw_h2(gw0.z, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt0,  8, tl, raw);
+                        dequant_q8_word_raw_h2(gw0.w, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt0, 12, tl, raw);
+                        dequant_q8_word_raw_h2(gw1.x, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt1,  0, tl, raw);
+                        dequant_q8_word_raw_h2(gw1.y, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt1,  4, tl, raw);
+                        dequant_q8_word_raw_h2(gw1.z, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt1,  8, tl, raw);
+                        dequant_q8_word_raw_h2(gw1.w, scale_h2, raw); store_q8_raw_to_shv(sh_u.v[warp], dt1, 12, tl, raw);
+                    }
                 }
             }
             else
@@ -720,7 +855,8 @@ void q_attn_wmma_split_qm_kernel(
     int page_size,
     float sm_scale,
     int window_left,
-    int q_len_total = Q_LEN
+    int q_len_total = Q_LEN,
+    const HipTreeMeta* __restrict__ tree_meta = nullptr
 )
 {
     constexpr int BLOCK_N  = 32;
@@ -745,7 +881,10 @@ void q_attn_wmma_split_qm_kernel(
 
     const int total_k_len = cache_seqlens[batch] + q_len_total;
     const int q_abs_0     = total_k_len - q_len_total;
-    const int q_abs       = q_abs_0 + qi_g;
+    const bool tree_on    = (tree_meta != nullptr) && (tree_meta->enabled != 0) && (qi_g < 16);
+    const int q_depth     = tree_on ? tree_meta->depth[qi_g] : qi_g;
+    const uint32_t q_tree_mask = tree_on ? tree_meta->mask[qi_g] : 0u;
+    const int q_abs       = q_abs_0 + q_depth;
 
     int n_start, n_end;
     if (window_left >= 0)
@@ -803,7 +942,10 @@ void q_attn_wmma_split_qm_kernel(
         if (qi_valid && h < group_size)
         {
             const half* q_ptr = q + (((int64_t)batch * q_len_total + qi_g) * num_q_heads + q_head_base + h) * 128;
-            rotate_q_head_to_lds(q_ptr, &sh_Q[qi][h][0], lane);
+            if constexpr (BITS == 16)
+                reinterpret_cast<uint2*>(&sh_Q[qi][h][lane * 4])[0] = reinterpret_cast<const uint2*>(q_ptr)[lane];
+            else
+                rotate_q_head_to_lds(q_ptr, &sh_Q[qi][h][0], lane);
         }
         else
         {
@@ -846,34 +988,43 @@ void q_attn_wmma_split_qm_kernel(
                 if (n0 + tok_b < n_end)
                 {
                     const int64_t r = base_row + tok_b;
-                    half2 scale_h2 = __half2half2(k_scales[r * gpt + kv_base_scales + g]);
-
-                    if constexpr (BITS == 4)
+                    if constexpr (BITS == 16)
                     {
-                        uint4 gw = *reinterpret_cast<const uint4*>(&cache_k[r * row_words + kv_base_words + g * 4]);
-                        uint32_t tmp[4];
-                        dequant_q4_word_h2(gw.x, scale_h2, tmp);
-                        dst32[0] = tmp[0]; dst32[1] = tmp[1]; dst32[2] = tmp[2]; dst32[3] = tmp[3];
-                        dequant_q4_word_h2(gw.y, scale_h2, tmp);
-                        dst32[4] = tmp[0]; dst32[5] = tmp[1]; dst32[6] = tmp[2]; dst32[7] = tmp[3];
-                        dequant_q4_word_h2(gw.z, scale_h2, tmp);
-                        dst32[8] = tmp[0]; dst32[9] = tmp[1]; dst32[10] = tmp[2]; dst32[11] = tmp[3];
-                        dequant_q4_word_h2(gw.w, scale_h2, tmp);
-                        dst32[12] = tmp[0]; dst32[13] = tmp[1]; dst32[14] = tmp[2]; dst32[15] = tmp[3];
+                        const uint4* kp = reinterpret_cast<const uint4*>(&cache_k[r * row_words + kv_base_words + g * 16]);
+                        uint4* d4 = reinterpret_cast<uint4*>(dst32);
+                        d4[0] = kp[0]; d4[1] = kp[1]; d4[2] = kp[2]; d4[3] = kp[3];
                     }
                     else
                     {
-                        const uint4* kp = reinterpret_cast<const uint4*>(&cache_k[r * row_words + kv_base_words + g * 8]);
-                        uint4 gw0 = kp[0], gw1 = kp[1];
-                        uint32_t tmp[2];
-                        dequant_q8_word_h2(gw0.x, scale_h2, tmp); dst32[0] = tmp[0]; dst32[1] = tmp[1];
-                        dequant_q8_word_h2(gw0.y, scale_h2, tmp); dst32[2] = tmp[0]; dst32[3] = tmp[1];
-                        dequant_q8_word_h2(gw0.z, scale_h2, tmp); dst32[4] = tmp[0]; dst32[5] = tmp[1];
-                        dequant_q8_word_h2(gw0.w, scale_h2, tmp); dst32[6] = tmp[0]; dst32[7] = tmp[1];
-                        dequant_q8_word_h2(gw1.x, scale_h2, tmp); dst32[8] = tmp[0]; dst32[9] = tmp[1];
-                        dequant_q8_word_h2(gw1.y, scale_h2, tmp); dst32[10] = tmp[0]; dst32[11] = tmp[1];
-                        dequant_q8_word_h2(gw1.z, scale_h2, tmp); dst32[12] = tmp[0]; dst32[13] = tmp[1];
-                        dequant_q8_word_h2(gw1.w, scale_h2, tmp); dst32[14] = tmp[0]; dst32[15] = tmp[1];
+                        half2 scale_h2 = __half2half2(k_scales[r * gpt + kv_base_scales + g]);
+
+                        if constexpr (BITS == 4)
+                        {
+                            uint4 gw = *reinterpret_cast<const uint4*>(&cache_k[r * row_words + kv_base_words + g * 4]);
+                            uint32_t tmp[4];
+                            dequant_q4_word_h2(gw.x, scale_h2, tmp);
+                            dst32[0] = tmp[0]; dst32[1] = tmp[1]; dst32[2] = tmp[2]; dst32[3] = tmp[3];
+                            dequant_q4_word_h2(gw.y, scale_h2, tmp);
+                            dst32[4] = tmp[0]; dst32[5] = tmp[1]; dst32[6] = tmp[2]; dst32[7] = tmp[3];
+                            dequant_q4_word_h2(gw.z, scale_h2, tmp);
+                            dst32[8] = tmp[0]; dst32[9] = tmp[1]; dst32[10] = tmp[2]; dst32[11] = tmp[3];
+                            dequant_q4_word_h2(gw.w, scale_h2, tmp);
+                            dst32[12] = tmp[0]; dst32[13] = tmp[1]; dst32[14] = tmp[2]; dst32[15] = tmp[3];
+                        }
+                        else
+                        {
+                            const uint4* kp = reinterpret_cast<const uint4*>(&cache_k[r * row_words + kv_base_words + g * 8]);
+                            uint4 gw0 = kp[0], gw1 = kp[1];
+                            uint32_t tmp[2];
+                            dequant_q8_word_h2(gw0.x, scale_h2, tmp); dst32[0] = tmp[0]; dst32[1] = tmp[1];
+                            dequant_q8_word_h2(gw0.y, scale_h2, tmp); dst32[2] = tmp[0]; dst32[3] = tmp[1];
+                            dequant_q8_word_h2(gw0.z, scale_h2, tmp); dst32[4] = tmp[0]; dst32[5] = tmp[1];
+                            dequant_q8_word_h2(gw0.w, scale_h2, tmp); dst32[6] = tmp[0]; dst32[7] = tmp[1];
+                            dequant_q8_word_h2(gw1.x, scale_h2, tmp); dst32[8] = tmp[0]; dst32[9] = tmp[1];
+                            dequant_q8_word_h2(gw1.y, scale_h2, tmp); dst32[10] = tmp[0]; dst32[11] = tmp[1];
+                            dequant_q8_word_h2(gw1.z, scale_h2, tmp); dst32[12] = tmp[0]; dst32[13] = tmp[1];
+                            dequant_q8_word_h2(gw1.w, scale_h2, tmp); dst32[14] = tmp[0]; dst32[15] = tmp[1];
+                        }
                     }
                 }
                 else
@@ -901,25 +1052,34 @@ void q_attn_wmma_split_qm_kernel(
                 if (n0 + tok_b < n_end)
                 {
                     const int64_t r = base_row + tok_b;
-                    half2 scale_h2 = __half2half2(k_scales[r * gpt + kv_base_scales + g]);
-
-                    if constexpr (BITS == 4)
+                    if constexpr (BITS == 16)
                     {
-                        uint2 gw = *reinterpret_cast<const uint2*>(&cache_k[r * row_words + kv_base_words + hg * 2]);
-                        uint32_t tmp[4];
-                        dequant_q4_word_h2(gw.x, scale_h2, tmp);
-                        dst32[0] = tmp[0]; dst32[1] = tmp[1]; dst32[2] = tmp[2]; dst32[3] = tmp[3];
-                        dequant_q4_word_h2(gw.y, scale_h2, tmp);
-                        dst32[4] = tmp[0]; dst32[5] = tmp[1]; dst32[6] = tmp[2]; dst32[7] = tmp[3];
+                        const uint4* kp = reinterpret_cast<const uint4*>(&cache_k[r * row_words + kv_base_words + hg * 8]);
+                        uint4* d4 = reinterpret_cast<uint4*>(dst32);
+                        d4[0] = kp[0]; d4[1] = kp[1];
                     }
                     else
                     {
-                        uint4 gw = *reinterpret_cast<const uint4*>(&cache_k[r * row_words + kv_base_words + hg * 4]);
-                        uint32_t tmp[2];
-                        dequant_q8_word_h2(gw.x, scale_h2, tmp); dst32[0] = tmp[0]; dst32[1] = tmp[1];
-                        dequant_q8_word_h2(gw.y, scale_h2, tmp); dst32[2] = tmp[0]; dst32[3] = tmp[1];
-                        dequant_q8_word_h2(gw.z, scale_h2, tmp); dst32[4] = tmp[0]; dst32[5] = tmp[1];
-                        dequant_q8_word_h2(gw.w, scale_h2, tmp); dst32[6] = tmp[0]; dst32[7] = tmp[1];
+                        half2 scale_h2 = __half2half2(k_scales[r * gpt + kv_base_scales + g]);
+
+                        if constexpr (BITS == 4)
+                        {
+                            uint2 gw = *reinterpret_cast<const uint2*>(&cache_k[r * row_words + kv_base_words + hg * 2]);
+                            uint32_t tmp[4];
+                            dequant_q4_word_h2(gw.x, scale_h2, tmp);
+                            dst32[0] = tmp[0]; dst32[1] = tmp[1]; dst32[2] = tmp[2]; dst32[3] = tmp[3];
+                            dequant_q4_word_h2(gw.y, scale_h2, tmp);
+                            dst32[4] = tmp[0]; dst32[5] = tmp[1]; dst32[6] = tmp[2]; dst32[7] = tmp[3];
+                        }
+                        else
+                        {
+                            uint4 gw = *reinterpret_cast<const uint4*>(&cache_k[r * row_words + kv_base_words + hg * 4]);
+                            uint32_t tmp[2];
+                            dequant_q8_word_h2(gw.x, scale_h2, tmp); dst32[0] = tmp[0]; dst32[1] = tmp[1];
+                            dequant_q8_word_h2(gw.y, scale_h2, tmp); dst32[2] = tmp[0]; dst32[3] = tmp[1];
+                            dequant_q8_word_h2(gw.z, scale_h2, tmp); dst32[4] = tmp[0]; dst32[5] = tmp[1];
+                            dequant_q8_word_h2(gw.w, scale_h2, tmp); dst32[6] = tmp[0]; dst32[7] = tmp[1];
+                        }
                     }
                 }
                 else
@@ -947,7 +1107,7 @@ void q_attn_wmma_split_qm_kernel(
 
         // 3. Online softmax + pack P into WmmaFragA
         WmmaFragA p_frag;
-        online_softmax_and_pack_p(S, O_acc, m, l, p_frag, n0 + half_id * 16, n_end, q_abs, window_left, scale_log2e, lane);
+        online_softmax_and_pack_p(S, O_acc, m, l, p_frag, n0 + half_id * 16, n_end, q_abs, window_left, scale_log2e, lane, q_abs_0, tree_on, q_tree_mask);
         __syncthreads();
 
         // 4. Single-pass branchless cooperative V load + packed half2 dequant into sh_KV.v[2][8][16][24]
@@ -965,30 +1125,41 @@ void q_attn_wmma_split_qm_kernel(
                 if (n0 + tok_b < n_end)
                 {
                     const int64_t r = base_row + tok_b;
-                    half2 scale_h2 = __half2half2(v_scales[r * gpt + kv_base_scales + g]);
-
-                    if constexpr (BITS == 4)
+                    if constexpr (BITS == 16)
                     {
-                        uint4 gw = *reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + g * 4]);
-                        half2 raw[4];
-                        dequant_q4_word_raw_h2(gw.x, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], dt0, 0, tl, raw);
-                        dequant_q4_word_raw_h2(gw.y, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], dt0, 8, tl, raw);
-                        dequant_q4_word_raw_h2(gw.z, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], dt1, 0, tl, raw);
-                        dequant_q4_word_raw_h2(gw.w, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], dt1, 8, tl, raw);
+                        const uint4* vp = reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + g * 16]);
+                        store_fp16_u4_to_shv(sh_KV.v[hid], dt0, 0, tl, vp[0]);
+                        store_fp16_u4_to_shv(sh_KV.v[hid], dt0, 8, tl, vp[1]);
+                        store_fp16_u4_to_shv(sh_KV.v[hid], dt1, 0, tl, vp[2]);
+                        store_fp16_u4_to_shv(sh_KV.v[hid], dt1, 8, tl, vp[3]);
                     }
                     else
                     {
-                        const uint4* vp = reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + g * 8]);
-                        uint4 gw0 = vp[0], gw1 = vp[1];
-                        half2 raw[2];
-                        dequant_q8_word_raw_h2(gw0.x, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt0,  0, tl, raw);
-                        dequant_q8_word_raw_h2(gw0.y, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt0,  4, tl, raw);
-                        dequant_q8_word_raw_h2(gw0.z, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt0,  8, tl, raw);
-                        dequant_q8_word_raw_h2(gw0.w, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt0, 12, tl, raw);
-                        dequant_q8_word_raw_h2(gw1.x, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt1,  0, tl, raw);
-                        dequant_q8_word_raw_h2(gw1.y, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt1,  4, tl, raw);
-                        dequant_q8_word_raw_h2(gw1.z, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt1,  8, tl, raw);
-                        dequant_q8_word_raw_h2(gw1.w, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt1, 12, tl, raw);
+                        half2 scale_h2 = __half2half2(v_scales[r * gpt + kv_base_scales + g]);
+
+                        if constexpr (BITS == 4)
+                        {
+                            uint4 gw = *reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + g * 4]);
+                            half2 raw[4];
+                            dequant_q4_word_raw_h2(gw.x, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], dt0, 0, tl, raw);
+                            dequant_q4_word_raw_h2(gw.y, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], dt0, 8, tl, raw);
+                            dequant_q4_word_raw_h2(gw.z, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], dt1, 0, tl, raw);
+                            dequant_q4_word_raw_h2(gw.w, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], dt1, 8, tl, raw);
+                        }
+                        else
+                        {
+                            const uint4* vp = reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + g * 8]);
+                            uint4 gw0 = vp[0], gw1 = vp[1];
+                            half2 raw[2];
+                            dequant_q8_word_raw_h2(gw0.x, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt0,  0, tl, raw);
+                            dequant_q8_word_raw_h2(gw0.y, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt0,  4, tl, raw);
+                            dequant_q8_word_raw_h2(gw0.z, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt0,  8, tl, raw);
+                            dequant_q8_word_raw_h2(gw0.w, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt0, 12, tl, raw);
+                            dequant_q8_word_raw_h2(gw1.x, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt1,  0, tl, raw);
+                            dequant_q8_word_raw_h2(gw1.y, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt1,  4, tl, raw);
+                            dequant_q8_word_raw_h2(gw1.z, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt1,  8, tl, raw);
+                            dequant_q8_word_raw_h2(gw1.w, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], dt1, 12, tl, raw);
+                        }
                     }
                 }
                 else
@@ -1016,23 +1187,32 @@ void q_attn_wmma_split_qm_kernel(
                 if (n0 + tok_b < n_end)
                 {
                     const int64_t r = base_row + tok_b;
-                    half2 scale_h2 = __half2half2(v_scales[r * gpt + kv_base_scales + g]);
-
-                    if constexpr (BITS == 4)
+                    if constexpr (BITS == 16)
                     {
-                        uint2 gw = *reinterpret_cast<const uint2*>(&cache_v[r * row_words + kv_base_words + hg * 2]);
-                        half2 raw[4];
-                        dequant_q4_word_raw_h2(gw.x, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], hg, 0, tl, raw);
-                        dequant_q4_word_raw_h2(gw.y, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], hg, 8, tl, raw);
+                        const uint4* vp = reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + hg * 8]);
+                        store_fp16_u4_to_shv(sh_KV.v[hid], hg, 0, tl, vp[0]);
+                        store_fp16_u4_to_shv(sh_KV.v[hid], hg, 8, tl, vp[1]);
                     }
                     else
                     {
-                        uint4 gw = *reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + hg * 4]);
-                        half2 raw[2];
-                        dequant_q8_word_raw_h2(gw.x, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], hg,  0, tl, raw);
-                        dequant_q8_word_raw_h2(gw.y, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], hg,  4, tl, raw);
-                        dequant_q8_word_raw_h2(gw.z, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], hg,  8, tl, raw);
-                        dequant_q8_word_raw_h2(gw.w, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], hg, 12, tl, raw);
+                        half2 scale_h2 = __half2half2(v_scales[r * gpt + kv_base_scales + g]);
+
+                        if constexpr (BITS == 4)
+                        {
+                            uint2 gw = *reinterpret_cast<const uint2*>(&cache_v[r * row_words + kv_base_words + hg * 2]);
+                            half2 raw[4];
+                            dequant_q4_word_raw_h2(gw.x, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], hg, 0, tl, raw);
+                            dequant_q4_word_raw_h2(gw.y, scale_h2, raw); store_q4_raw_to_shv(sh_KV.v[hid], hg, 8, tl, raw);
+                        }
+                        else
+                        {
+                            uint4 gw = *reinterpret_cast<const uint4*>(&cache_v[r * row_words + kv_base_words + hg * 4]);
+                            half2 raw[2];
+                            dequant_q8_word_raw_h2(gw.x, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], hg,  0, tl, raw);
+                            dequant_q8_word_raw_h2(gw.y, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], hg,  4, tl, raw);
+                            dequant_q8_word_raw_h2(gw.z, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], hg,  8, tl, raw);
+                            dequant_q8_word_raw_h2(gw.w, scale_h2, raw); store_q8_raw_to_shv(sh_KV.v[hid], hg, 12, tl, raw);
+                        }
                     }
                 }
                 else
@@ -1110,7 +1290,7 @@ void q_attn_wmma_split_qm_kernel(
 // =============================================================================
 // Arg index 3: num_splits (int, 4B) -> matches GP_attn_num_splits!
 
-template <bool HAS_GATE>
+template <bool HAS_GATE, bool DO_H32>
 __global__ __launch_bounds__(32)
 void q_attn_wmma_combine_kernel(
     const float* __restrict__ partial_o,
@@ -1170,14 +1350,25 @@ void q_attn_wmma_combine_kernel(
         }
     }
 
-    float scale = ((l_sum == 0.0f) ? 0.0f : (1.0f / l_sum)) * kInvSqrt32;
-    a0 *= scale;
-    a1 *= scale;
-    a2 *= scale;
-    a3 *= scale;
+    if constexpr (DO_H32)
+    {
+        float scale = ((l_sum == 0.0f) ? 0.0f : (1.0f / l_sum)) * kInvSqrt32;
+        a0 *= scale;
+        a1 *= scale;
+        a2 *= scale;
+        a3 *= scale;
 
-    qattn_had_4_inreg(a0, a1, a2, a3);
-    qattn_had_8_subgroup(a0, a1, a2, a3, lane);
+        qattn_had_4_inreg(a0, a1, a2, a3);
+        qattn_had_8_subgroup(a0, a1, a2, a3, lane);
+    }
+    else
+    {
+        float scale = (l_sum == 0.0f) ? 0.0f : (1.0f / l_sum);
+        a0 *= scale;
+        a1 *= scale;
+        a2 *= scale;
+        a3 *= scale;
+    }
 
     const int64_t out_off = (int64_t)block * 128 + lane * 4;
     if constexpr (HAS_GATE)
@@ -1216,6 +1407,7 @@ static void launch_split_for_bits(
     float* pml_ptr,
     const half* ks_ptr,
     const half* vs_ptr,
+    const HipTreeMeta* tree_meta,
     cudaStream_t stream,
     Graph* graph
 )
@@ -1229,7 +1421,7 @@ static void launch_split_for_bits(
             fn<<<grid, 2 * QL * 32, 0, stream>>>(                                                           \
                 q_ptr, ck_ptr, cv_ptr, bt_ptr, seq_ptr, po_ptr, pml_ptr,                                    \
                 split_len, num_pages_per_seq, num_splits, ks_ptr, vs_ptr,                                   \
-                num_q_heads, num_kv_heads, page_size, sm_scale, window_left, QL                             \
+                num_q_heads, num_kv_heads, page_size, sm_scale, window_left, QL, tree_meta                  \
             );                                                                                              \
             kfn = (void*)fn;                                                                                \
         } while (0)
@@ -1262,7 +1454,7 @@ static void launch_split_for_bits(
             fn<<<grid2, 16 * 32, 0, stream>>>(
                 q_ptr, ck_ptr, cv_ptr, bt_ptr, seq_ptr, po_ptr, pml_ptr,
                 split_len, num_pages_per_seq, num_splits, ks_ptr, vs_ptr,
-                num_q_heads, num_kv_heads, page_size, sm_scale, window_left, q_len
+                num_q_heads, num_kv_heads, page_size, sm_scale, window_left, q_len, tree_meta
             );
             kfn = (void*)fn;
             break;
@@ -1311,7 +1503,7 @@ bool hip_q_attn_eligible(
 {
     if (!hip_q_attn_enabled()) return false;
     if (head_dim != 128 || v_head_dim != 128) return false;
-    if (k_bits != v_bits || (k_bits != 4 && k_bits != 8)) return false;
+    if (k_bits != v_bits || (k_bits != 4 && k_bits != 8 && k_bits != 16)) return false;
     if (q_len < 1 || q_len > 16) return false;
     if (num_kv_heads <= 0 || num_q_heads % num_kv_heads != 0) return false;
     int group_size = num_q_heads / num_kv_heads;
@@ -1361,10 +1553,11 @@ void hip_q_attn_launch(
     const int*      seq_ptr = (const int*)cache_seqlens.data_ptr();
     float*          po_ptr  = (float*)partial_o.data_ptr();
     float*          pml_ptr = (float*)partial_ml.data_ptr();
-    const half*     ks_ptr  = (const half*)cache_k_scales.data_ptr();
-    const half*     vs_ptr  = (const half*)cache_v_scales.data_ptr();
+    const half*     ks_ptr  = (bits == 16) ? nullptr : (const half*)cache_k_scales.data_ptr();
+    const half*     vs_ptr  = (bits == 16) ? nullptr : (const half*)cache_v_scales.data_ptr();
     half*           o_ptr   = (half*)out.data_ptr();
     const half*     g_ptr   = (const half*)gate_ptr;
+    const HipTreeMeta* tree_meta = get_hip_tree_meta(q.device().index());
 
     if (bits == 4)
     {
@@ -1372,39 +1565,51 @@ void hip_q_attn_launch(
             bsz, q_len, num_q_heads, num_kv_heads, page_size, sm_scale, window_left,
             splits_cap, num_splits, split_len, num_pages_per_seq,
             q_ptr, ck_ptr, cv_ptr, bt_ptr, seq_ptr, po_ptr, pml_ptr, ks_ptr, vs_ptr,
-            stream, graph
+            tree_meta, stream, graph
         );
     }
-    else
+    else if (bits == 8)
     {
         launch_split_for_bits<8>(
             bsz, q_len, num_q_heads, num_kv_heads, page_size, sm_scale, window_left,
             splits_cap, num_splits, split_len, num_pages_per_seq,
             q_ptr, ck_ptr, cv_ptr, bt_ptr, seq_ptr, po_ptr, pml_ptr, ks_ptr, vs_ptr,
-            stream, graph
+            tree_meta, stream, graph
+        );
+    }
+    else
+    {
+        launch_split_for_bits<16>(
+            bsz, q_len, num_q_heads, num_kv_heads, page_size, sm_scale, window_left,
+            splits_cap, num_splits, split_len, num_pages_per_seq,
+            q_ptr, ck_ptr, cv_ptr, bt_ptr, seq_ptr, po_ptr, pml_ptr, ks_ptr, vs_ptr,
+            tree_meta, stream, graph
         );
     }
 
     dim3 cgrid(bsz * q_len * num_q_heads, 1, 1);
     void* cfn = nullptr;
+    const bool do_h32 = (bits != 16);
+    #define LAUNCH_COMBINE(HG, H32)                                                     \
+        do {                                                                            \
+            auto fn = q_attn_wmma_combine_kernel<HG, H32>;                              \
+            fn<<<cgrid, 32, 0, stream>>>(                                               \
+                po_ptr, pml_ptr, o_ptr, num_splits, g_ptr,                              \
+                q_len, num_q_heads, num_kv_heads                                        \
+            );                                                                          \
+            cfn = (void*)fn;                                                            \
+        } while (0)
     if (has_gate)
     {
-        auto fn = q_attn_wmma_combine_kernel<true>;
-        fn<<<cgrid, 32, 0, stream>>>(
-            po_ptr, pml_ptr, o_ptr, num_splits, g_ptr,
-            q_len, num_q_heads, num_kv_heads
-        );
-        cfn = (void*)fn;
+        if (do_h32) LAUNCH_COMBINE(true, true);
+        else        LAUNCH_COMBINE(true, false);
     }
     else
     {
-        auto fn = q_attn_wmma_combine_kernel<false>;
-        fn<<<cgrid, 32, 0, stream>>>(
-            po_ptr, pml_ptr, o_ptr, num_splits, g_ptr,
-            q_len, num_q_heads, num_kv_heads
-        );
-        cfn = (void*)fn;
+        if (do_h32) LAUNCH_COMBINE(false, true);
+        else        LAUNCH_COMBINE(false, false);
     }
+    #undef LAUNCH_COMBINE
     cuda_check(cudaPeekAtLastError());
 
     if (graph)
@@ -1442,8 +1647,9 @@ void hip_q_attn_decode(
     const int q_len = (int)q.size(1);
     const int num_q_heads = (int)q.size(2);
     const int head_dim = (int)q.size(3);
-    const int gpt = (int)cache_k_scales.size(2);
-    const int num_kv_heads = gpt / (head_dim / 32);
+    const int num_kv_heads = (bits == 16)
+        ? (int)cache_k.size(2)
+        : ((int)cache_k_scales.size(2) / (head_dim / 32));
     const int group_size = num_q_heads / num_kv_heads;
     const int bt_width = (int)block_table.size(1);
     const int bound = (max_kv_len > 0) ? (max_kv_len + q_len) : (bt_width * page_size + q_len);
@@ -1475,6 +1681,253 @@ void hip_q_attn_decode(
         sm_scale, window_left, num_splits, num_splits, split_len,
         stream, nullptr
     );
+}
+
+void hip_q_attn_set_tree(
+    const at::Tensor& depth,
+    const at::Tensor& mask
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(depth.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK(depth.dim() == 1 && mask.dim() == 1 && depth.size(0) == mask.size(0),
+                "hip_q_attn_set_tree: depth and mask must be 1D with matching lengths");
+    TORCH_CHECK(depth.dtype() == at::kInt && mask.dtype() == at::kInt,
+                "hip_q_attn_set_tree: depth and mask must be int32");
+    TORCH_CHECK(depth.is_cuda() && mask.is_cuda() && depth.is_contiguous() && mask.is_contiguous(),
+                "hip_q_attn_set_tree: depth and mask must be contiguous CUDA tensors");
+    int W = (int)depth.size(0);
+    TORCH_CHECK(W >= 1 && W <= 16, "hip_q_attn_set_tree: width must be in 1..16");
+    HipTreeMeta* meta = get_hip_tree_meta(depth.device().index());
+    TORCH_CHECK(meta != nullptr, "hip_q_attn_set_tree: invalid device");
+    hip_q_attn_set_tree_kernel<<<1, 16, 0, stream>>>(
+        meta, (const int32_t*)depth.data_ptr(), (const int32_t*)mask.data_ptr(), W
+    );
+    cuda_check(cudaPeekAtLastError());
+}
+
+void hip_q_attn_clear_tree(int device_index)
+{
+    int dev = (device_index >= 0) ? device_index : c10::cuda::current_device();
+    const at::cuda::CUDAGuard device_guard(dev);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    HipTreeMeta* meta = get_hip_tree_meta(dev);
+    if (!meta) return;
+    hip_q_attn_clear_tree_kernel<<<1, 1, 0, stream>>>(meta);
+    cuda_check(cudaPeekAtLastError());
+}
+
+namespace {
+
+__global__ __launch_bounds__(256)
+void hip_kv_compact_quant_kernel(
+    const int64_t* __restrict__ qk_ptrs,
+    const int64_t* __restrict__ qv_ptrs,
+    const int64_t* __restrict__ sk_ptrs,
+    const int64_t* __restrict__ sv_ptrs,
+    const int32_t* __restrict__ bt,
+    int p0,
+    const int32_t* __restrict__ path,
+    int path_len,
+    int page_size,
+    int k_row_words,
+    int v_row_words,
+    int s_row_elems
+)
+{
+    const int layer = blockIdx.x;
+    const int tid   = threadIdx.x;
+    uint32_t* qk = reinterpret_cast<uint32_t*>(qk_ptrs[layer]);
+    uint32_t* qv = reinterpret_cast<uint32_t*>(qv_ptrs[layer]);
+    half*     sk = reinterpret_cast<half*>(sk_ptrs[layer]);
+    half*     sv = reinterpret_cast<half*>(sv_ptrs[layer]);
+
+    for (int i = 1; i < path_len; ++i)
+    {
+        const int src_n = path[i];
+        if (src_n == i) continue;
+        const int src_pos = p0 + src_n;
+        const int dst_pos = p0 + i;
+        const int64_t src_row = (int64_t)bt[src_pos / page_size] * page_size + (src_pos % page_size);
+        const int64_t dst_row = (int64_t)bt[dst_pos / page_size] * page_size + (dst_pos % page_size);
+
+        for (int j = tid; j < k_row_words; j += 256)
+            qk[dst_row * k_row_words + j] = qk[src_row * k_row_words + j];
+        for (int j = tid; j < v_row_words; j += 256)
+            qv[dst_row * v_row_words + j] = qv[src_row * v_row_words + j];
+        for (int j = tid; j < s_row_elems; j += 256)
+        {
+            sk[dst_row * s_row_elems + j] = sk[src_row * s_row_elems + j];
+            sv[dst_row * s_row_elems + j] = sv[src_row * s_row_elems + j];
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(256)
+void hip_kv_compact_fp16_kernel(
+    const int64_t* __restrict__ k_ptrs,
+    const int64_t* __restrict__ v_ptrs,
+    int64_t slot_elem_off,
+    int swa_base,
+    const int32_t* __restrict__ path,
+    int path_len,
+    int row_u32
+)
+{
+    const int layer = blockIdx.x;
+    const int tid   = threadIdx.x;
+    uint32_t* k = reinterpret_cast<uint32_t*>(k_ptrs[layer]) + slot_elem_off;
+    uint32_t* v = reinterpret_cast<uint32_t*>(v_ptrs[layer]) + slot_elem_off;
+
+    for (int i = 1; i < path_len; ++i)
+    {
+        const int src_n = path[i];
+        if (src_n == i) continue;
+        const int64_t src_off = (int64_t)(swa_base + src_n) * row_u32;
+        const int64_t dst_off = (int64_t)(swa_base + i) * row_u32;
+        for (int j = tid; j < row_u32; j += 256)
+        {
+            k[dst_off + j] = k[src_off + j];
+            v[dst_off + j] = v[src_off + j];
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(256)
+void hip_kv_compact_paged_fp16_kernel(
+    const int64_t* __restrict__ k_ptrs,
+    const int64_t* __restrict__ v_ptrs,
+    const int32_t* __restrict__ bt,
+    int p0,
+    const int32_t* __restrict__ path,
+    int path_len,
+    int page_size,
+    int row_u32
+)
+{
+    const int layer = blockIdx.x;
+    const int tid   = threadIdx.x;
+    uint32_t* k = reinterpret_cast<uint32_t*>(k_ptrs[layer]);
+    uint32_t* v = reinterpret_cast<uint32_t*>(v_ptrs[layer]);
+
+    for (int i = 1; i < path_len; ++i)
+    {
+        const int src_n = path[i];
+        if (src_n == i) continue;
+        const int src_pos = p0 + src_n;
+        const int dst_pos = p0 + i;
+        const int64_t src_row = (int64_t)bt[src_pos / page_size] * page_size + (src_pos % page_size);
+        const int64_t dst_row = (int64_t)bt[dst_pos / page_size] * page_size + (dst_pos % page_size);
+        const int64_t src_off = src_row * row_u32;
+        const int64_t dst_off = dst_row * row_u32;
+        for (int j = tid; j < row_u32; j += 256)
+        {
+            k[dst_off + j] = k[src_off + j];
+            v[dst_off + j] = v[src_off + j];
+        }
+        __syncthreads();
+    }
+}
+
+} // anonymous namespace
+
+void hip_kv_compact_quant(
+    const at::Tensor& qk_ptrs,
+    const at::Tensor& qv_ptrs,
+    const at::Tensor& sk_ptrs,
+    const at::Tensor& sv_ptrs,
+    const at::Tensor& block_table,
+    int p0,
+    const at::Tensor& path,
+    int page_size,
+    int k_row_words,
+    int v_row_words,
+    int s_row_elems
+)
+{
+    const int num_layers = (int)qk_ptrs.size(0);
+    const int path_len = (int)path.size(0);
+    if (num_layers <= 0 || path_len <= 1) return;
+    const at::cuda::OptionalCUDAGuard device_guard(qk_ptrs.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK(qk_ptrs.is_cuda() && path.is_cuda() && block_table.is_cuda(), "hip_kv_compact_quant: CUDA tensors required");
+    hip_kv_compact_quant_kernel<<<num_layers, 256, 0, stream>>>(
+        (const int64_t*)qk_ptrs.data_ptr(),
+        (const int64_t*)qv_ptrs.data_ptr(),
+        (const int64_t*)sk_ptrs.data_ptr(),
+        (const int64_t*)sv_ptrs.data_ptr(),
+        (const int32_t*)block_table.data_ptr(),
+        p0,
+        (const int32_t*)path.data_ptr(),
+        path_len,
+        page_size,
+        k_row_words,
+        v_row_words,
+        s_row_elems
+    );
+    cuda_check(cudaPeekAtLastError());
+}
+
+void hip_kv_compact_fp16(
+    const at::Tensor& k_ptrs,
+    const at::Tensor& v_ptrs,
+    int slot,
+    int kv_state_size,
+    int swa_base,
+    const at::Tensor& path,
+    int row_elems
+)
+{
+    const int num_layers = (int)k_ptrs.size(0);
+    const int path_len = (int)path.size(0);
+    if (num_layers <= 0 || path_len <= 1) return;
+    TORCH_CHECK((row_elems % 2) == 0, "hip_kv_compact_fp16: row_elems must be even");
+    const at::cuda::OptionalCUDAGuard device_guard(k_ptrs.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int row_u32 = row_elems / 2;
+    const int64_t slot_elem_off = (int64_t)slot * kv_state_size * row_u32;
+    hip_kv_compact_fp16_kernel<<<num_layers, 256, 0, stream>>>(
+        (const int64_t*)k_ptrs.data_ptr(),
+        (const int64_t*)v_ptrs.data_ptr(),
+        slot_elem_off,
+        swa_base,
+        (const int32_t*)path.data_ptr(),
+        path_len,
+        row_u32
+    );
+    cuda_check(cudaPeekAtLastError());
+}
+
+void hip_kv_compact_paged_fp16(
+    const at::Tensor& k_ptrs,
+    const at::Tensor& v_ptrs,
+    const at::Tensor& block_table,
+    int p0,
+    const at::Tensor& path,
+    int page_size,
+    int row_elems
+)
+{
+    const int num_layers = (int)k_ptrs.size(0);
+    const int path_len = (int)path.size(0);
+    if (num_layers <= 0 || path_len <= 1) return;
+    TORCH_CHECK((row_elems % 2) == 0, "hip_kv_compact_paged_fp16: row_elems must be even");
+    const at::cuda::OptionalCUDAGuard device_guard(k_ptrs.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int row_u32 = row_elems / 2;
+    hip_kv_compact_paged_fp16_kernel<<<num_layers, 256, 0, stream>>>(
+        (const int64_t*)k_ptrs.data_ptr(),
+        (const int64_t*)v_ptrs.data_ptr(),
+        (const int32_t*)block_table.data_ptr(),
+        p0,
+        (const int32_t*)path.data_ptr(),
+        path_len,
+        page_size,
+        row_u32
+    );
+    cuda_check(cudaPeekAtLastError());
 }
 
 #endif

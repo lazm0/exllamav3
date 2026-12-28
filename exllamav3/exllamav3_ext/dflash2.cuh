@@ -33,3 +33,28 @@ void dflash2_topk
     at::Tensor& values,
     at::Tensor& indices
 );
+
+void dflash2_tree_build
+(
+    const at::Tensor& unary,
+    const at::Tensor& cands,
+    const at::Tensor& gate,
+    const at::Tensor& pred_cb,
+    const at::Tensor& succ_cb,
+    const at::Tensor& anchor,
+    at::Tensor& out_toks,
+    at::Tensor& out_depth,
+    at::Tensor& out_parent,
+    at::Tensor& out_mask,
+    at::Tensor& out_pick,
+    at::Tensor& out_q_weights,
+    int64_t width,
+    double beta,
+    double beta_slope,
+    double q_beta,
+    int64_t seed,
+    double output_multiplier,
+    double softcap,
+    bool softcap_post,
+    bool linear
+);

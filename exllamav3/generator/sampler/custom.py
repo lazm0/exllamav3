@@ -1283,3 +1283,151 @@ class CustomSampler(Sampler):
         assert return_state or state.state == SS.DONE, "Sampling logic error"
 
         return state if return_state else state.sample.view(out_shape)
+
+    def supports_tree_distribution(self) -> bool:
+        """Whether compute_distribution() can produce the exact target sampling distribution
+        for lossless speculative tree rejection sampling."""
+        if self.is_greedy:
+            return True
+        if not self.steps:
+            return False
+        last = self.steps[-1]
+        return type(last) in (SS_Fused, SS_Sample, SS_Sample_mn)
+
+    @torch.inference_mode
+    def compute_distribution(
+        self,
+        logits: torch.Tensor,
+        sequence_ids: torch.Tensor | None = None,
+        tokenizer: Tokenizer | None = None,
+        logit_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Compute exact normalized sampling probabilities (1D fp32 tensor of length V on
+        logits.device) for a single (1, 1, V) or (1, V) logit row, matching forward() exactly."""
+        if not self.steps:
+            return None
+        last = self.steps[-1]
+        if type(last) not in (SS_Fused, SS_Sample, SS_Sample_mn):
+            return None
+
+        dim = logits.shape[-1]
+        row = logits.reshape(1, dim)
+        if row.dtype != torch.float:
+            row = row.float()
+        else:
+            row = row.clone()
+
+        vocab_lim = dim
+        if tokenizer is not None and tokenizer.actual_vocab_size < dim:
+            vocab_lim = tokenizer.actual_vocab_size
+            row[:, vocab_lim:] = -float("inf")
+
+        if logit_mask is not None:
+            if logit_mask.dtype == torch.int32:
+                masked = torch.empty_like(row)
+                ext.apply_logit_bitmask(row, masked, logit_mask)
+                row = masked
+            else:
+                pad = dim - logit_mask.shape[-1]
+                lm = F.pad(logit_mask, (0, pad), value = float("-inf")) if pad > 0 else logit_mask
+                row = row + lm.float()
+
+        state = SamplingState(
+            rand_u32 = 0,
+            dim = dim,
+            bsz = 1,
+            in_logits = row,
+            logits = row,
+            past_ids = sequence_ids,
+            tokenizer = tokenizer,
+            state = SS.LOGITS,
+        )
+
+        # Run all prefix steps before the terminal sampling step
+        for ss in self.steps[:-1]:
+            ss.run(state)
+
+        if type(last) is SS_Fused:
+            l = (state.logits if state.logits is not None else state.in_logits)[0]
+            if l.dtype != torch.float:
+                l = l.float()
+            l_max = l.max()
+            if not torch.isfinite(l_max):
+                probs = torch.zeros((dim,), dtype = torch.float, device = l.device)
+                probs[0] = 1.0
+                return probs
+
+            if last.mode == SS_Fused.MODE_GREEDY:
+                probs = torch.zeros((dim,), dtype = torch.float, device = l.device)
+                probs[int(torch.argmax(l).item())] = 1.0
+                return probs
+
+            inv_t = last.inv_temp
+            inv_tf = last.inv_temp_filter
+
+            if last.mode == SS_Fused.MODE_SAMPLE:
+                return torch.softmax(l * inv_t, dim = -1)
+
+            if last.mode == SS_Fused.MODE_SAMPLE_MINP:
+                thresh = l_max + last.minp_log
+                l_f = torch.where(l >= thresh, l * inv_t, torch.full_like(l, -float("inf")))
+                return torch.softmax(l_f, dim = -1)
+
+            # MODE_SAMPLE_FILTERS: exact min_p -> top_k -> top_p -> temperature
+            # Narrow to active indices early whenever min_p or top_k reduces support
+            idx = None
+            vals = l
+            if last.filters & SS_Fused.F_MINP:
+                thresh = l_max + last.minp_log
+                idx = torch.nonzero(vals >= thresh, as_tuple = False).squeeze(-1)
+                if idx.numel() == 0:
+                    idx = torch.argmax(vals, dim = -1, keepdim = True)
+                vals = vals[idx]
+            if last.filters & SS_Fused.F_TOPK:
+                k = min(last.top_k, vals.numel())
+                if k < vals.numel():
+                    top_v, top_i = torch.topk(vals, k, sorted = True)
+                    vals = top_v
+                    idx = top_i if idx is None else idx[top_i]
+            if last.filters & SS_Fused.F_TOPP:
+                vals, order = torch.sort(vals, descending = True)
+                idx = order if idx is None else idx[order]
+                pf = torch.softmax(vals * inv_tf, dim = -1)
+                csum = torch.cumsum(pf, dim = -1)
+                keep = (csum - pf) < last.top_p
+                keep[0] = True
+                n_keep = int(keep.sum().item())
+                vals = vals[:n_keep]
+                idx = idx[:n_keep]
+
+            sub_p = torch.softmax(vals * inv_t, dim = -1)
+            if idx is None:
+                return sub_p
+            probs = torch.zeros((dim,), dtype = torch.float, device = l.device)
+            probs.scatter_(0, idx, sub_p)
+            return probs
+
+        # Non-fused terminal SS_Sample / SS_Sample_mn
+        match state.state:
+            case SS.PROBS_N:
+                return state.probs[0]
+            case SS.PROBS:
+                p = state.probs[0]
+                return p / p.sum()
+            case SS.LOGITS | SS.INIT:
+                l = (state.logits if state.logits is not None else state.in_logits)[0].float()
+                return torch.softmax(l, dim = -1)
+            case SS.PROBS_N_S | SS.PROBS_S:
+                p = state.probs[0]
+                if state.state == SS.PROBS_S:
+                    p = p / p.sum()
+                probs = torch.zeros((dim,), dtype = torch.float, device = p.device)
+                probs.scatter_(0, state.indices[0], p)
+                return probs
+            case SS.LOGITS_S:
+                p = torch.softmax(state.logits[0].float(), dim = -1)
+                probs = torch.zeros((dim,), dtype = torch.float, device = p.device)
+                probs.scatter_(0, state.indices[0], p)
+                return probs
+            case _:
+                return None

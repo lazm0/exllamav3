@@ -550,3 +550,363 @@ void dflash2_topk
     #undef LAUNCH
     cuda_check(cudaPeekAtLastError());
 }
+
+
+// DFlash2 best-first speculative tree builder (greedy and without-replacement sampled trees).
+// Expands up to W <= 16 nodes starting from anchor (node 0, depth 0), scoring each expanded
+// node's k <= 32 candidates at depth d using the rank-R predecessor/successor selector.
+// Produces:
+//   out_toks[W]      (int64) : token id per tree node (node 0 = anchor)
+//   out_depth[W]     (int32) : depth relative to anchor (0 .. rows)
+//   out_parent[W]    (int32) : parent node index (-1 for root)
+//   out_mask[W]      (int32) : 16-bit ancestor bitmask (bit j set iff j is ancestor of n or j == n)
+//   out_pick[W]      (int32) : candidate slot index in 0..k-1 chosen for node n (0 for root)
+//   out_q_weights[W, k] (fp32): unnormalized proposal weights q[n][c] for sampled trees
+
+#define TREE_THREADS 512
+#define TREE_MAX_W   16
+#define TREE_MAX_K   32
+
+__device__ __forceinline__ float dflash2_tree_uniform(uint64_t seed, int step)
+{
+    uint64_t z = seed + (uint64_t)(step + 1) * 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    return (float)(z >> 40) * (1.0f / 16777216.0f);
+}
+
+template <typename TG, typename TC>
+__global__ __launch_bounds__(TREE_THREADS)
+void dflash2_tree_build_kernel
+(
+    const float* __restrict__ unary,        // [rows, k]
+    const int64_t* __restrict__ cands,      // [rows, k]
+    const TG* __restrict__ gate,            // [rows, rank]
+    const TC* __restrict__ pred_cb,         // [vocab, rank]
+    const TC* __restrict__ succ_cb,         // [vocab, rank]
+    const int64_t* __restrict__ anchor,     // [1]
+    int64_t* __restrict__ out_toks,         // [W]
+    int32_t* __restrict__ out_depth,        // [W]
+    int32_t* __restrict__ out_parent,       // [W]
+    int32_t* __restrict__ out_mask,         // [W]
+    int32_t* __restrict__ out_pick,         // [W]
+    float* __restrict__ out_q_weights,      // [W, k]
+    const int rows,
+    const int k,
+    const int rank,
+    const int W,
+    const float beta,
+    const float beta_slope,
+    const float q_beta,
+    const uint64_t seed,
+    const float output_multiplier,
+    const float softcap,
+    const bool softcap_post,
+    const bool linear
+)
+{
+    extern __shared__ float key[];          // [rank]
+    __shared__ float    score[TREE_MAX_K];
+    __shared__ float    front[TREE_MAX_W * TREE_MAX_K];
+    __shared__ float    qw[TREE_MAX_W][TREE_MAX_K];
+    __shared__ float    bv[TREE_THREADS / 32];
+    __shared__ int      bi[TREE_THREADS / 32];
+    __shared__ float    np[TREE_MAX_W];
+    __shared__ float    opt[TREE_MAX_W];
+    __shared__ int64_t  tok_sh[TREE_MAX_W];
+    __shared__ int32_t  depth_sh[TREE_MAX_W];
+    __shared__ int32_t  parent_sh[TREE_MAX_W];
+    __shared__ int32_t  pick_sh[TREE_MAX_W];
+    __shared__ uint32_t mask_sh[TREE_MAX_W];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool sampled = (q_beta > 0.0f);
+
+    if (tid == 0)
+    {
+        int64_t a0 = anchor[0];
+        tok_sh[0]    = a0;
+        depth_sh[0]  = 0;
+        parent_sh[0] = -1;
+        pick_sh[0]   = 0;
+        mask_sh[0]   = 1u;
+        np[0]        = 1.0f;
+        out_toks[0]  = a0;
+    }
+    __syncthreads();
+
+    auto option_val = [&](int u) -> float
+    {
+        float w = 0.0f;
+        float e = 0.0f;
+        for (int c = 0; c < k; ++c)
+        {
+            float qv = qw[u][c];
+            w += qv;
+            e += qv * front[u * k + c];
+        }
+        return (w > 0.0f) ? (np[u] * e / w) : -1.0f;
+    };
+
+    #pragma unroll 1
+    for (int n = 0; n < W; ++n)
+    {
+        const int d = depth_sh[n];
+        if (tid == 0)
+        {
+            out_depth[n]  = d;
+            out_parent[n] = parent_sh[n];
+            out_mask[n]   = (int32_t)mask_sh[n];
+            out_pick[n]   = pick_sh[n];
+        }
+
+        if (n == W - 1)
+        {
+            if (tid < k) out_q_weights[n * k + tid] = 0.0f;
+            break;
+        }
+
+        if (d < rows)
+        {
+            const int64_t pred = tok_sh[n];
+            const TC* a_row = pred_cb + pred * rank;
+            const TG* g_row = gate + (int64_t)d * rank;
+            for (int r = tid; r < rank; r += TREE_THREADS)
+                key[r] = to_f(a_row[r]) * to_f(g_row[r]);
+            __syncthreads();
+
+            const int64_t* c_row = cands + (int64_t)d * k;
+            const float*   u_row = unary + (int64_t)d * k;
+            for (int c = warp; c < k; c += TREE_THREADS / 32)
+            {
+                const TC* b_row = succ_cb + c_row[c] * rank;
+                float dot = 0.0f;
+                for (int r = lane; r < rank; r += 32)
+                    dot += key[r] * to_f(b_row[r]);
+                for (int off = 16; off > 0; off >>= 1)
+                    dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                if (lane == 0)
+                {
+                    float u = u_row[c];
+                    float s;
+                    if (softcap > 0.0f)
+                    {
+                        if (softcap_post)
+                            s = softcap * tanhf((u + dot) * (output_multiplier / softcap));
+                        else
+                            s = softcap * tanhf(u * (output_multiplier / softcap)) + dot * output_multiplier;
+                    }
+                    else
+                    {
+                        s = (u + dot) * output_multiplier;
+                    }
+                    score[c] = s;
+                }
+            }
+            __syncthreads();
+
+            if (tid < k)
+            {
+                const float bd = fmaxf(0.1f, beta + beta_slope * (float)d);
+                int best = 0;
+                for (int i = 1; i < k; ++i)
+                    if (score[i] > score[best]) best = i;
+                float sum = 0.0f;
+                for (int i = 0; i < k; ++i)
+                    sum += expf(bd * (score[i] - score[best]));
+                const float pc = expf(bd * (score[tid] - score[best])) / sum;
+                if (sampled)
+                {
+                    front[n * k + tid] = pc;
+                    const float qv = expf(q_beta * (score[tid] - score[best]));
+                    qw[n][tid] = qv;
+                    out_q_weights[n * k + tid] = qv;
+                }
+                else
+                {
+                    front[n * k + tid] = (linear && tid != best) ? -1.0f : (np[n] * pc);
+                    qw[n][tid] = 0.0f;
+                    out_q_weights[n * k + tid] = 0.0f;
+                }
+            }
+        }
+        else if (tid < k)
+        {
+            front[n * k + tid] = -1.0f;
+            qw[n][tid] = 0.0f;
+            out_q_weights[n * k + tid] = 0.0f;
+        }
+        __syncthreads();
+
+        if (sampled)
+        {
+            if (tid == 0)
+            {
+                opt[n] = option_val(n);
+                int u = 0;
+                for (int i = 1; i <= n; ++i)
+                    if (opt[i] > opt[u]) u = i;
+                float w = 0.0f;
+                for (int c = 0; c < k; ++c) w += qw[u][c];
+                float r = dflash2_tree_uniform(seed, n) * w;
+                int k_pick = 0;
+                for (int c = 0; c < k; ++c)
+                {
+                    if (qw[u][c] <= 0.0f) continue;
+                    k_pick = c;
+                    if (r < qw[u][c]) break;
+                    r -= qw[u][c];
+                }
+                const int du = depth_sh[u];
+                const int64_t tok = cands[(int64_t)du * k + k_pick];
+                tok_sh[n + 1]    = tok;
+                out_toks[n + 1]  = tok;
+                depth_sh[n + 1]  = du + 1;
+                parent_sh[n + 1] = u;
+                pick_sh[n + 1]   = k_pick;
+                mask_sh[n + 1]   = mask_sh[u] | (1u << (n + 1));
+                np[n + 1]        = np[u] * front[u * k + k_pick];
+                qw[u][k_pick]    = 0.0f;
+                opt[u]           = linear ? -1.0f : option_val(u);
+            }
+            __syncthreads();
+            continue;
+        }
+
+        // Greedy best-first: find highest cumulative probability across all open frontier slots
+        const int total = (n + 1) * k;
+        float v = (tid < total) ? front[tid] : -2.0f;
+        int   idx = tid;
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            const float pv = __shfl_xor_sync(0xffffffffu, v, off);
+            const int   pi = __shfl_xor_sync(0xffffffffu, idx, off);
+            if (pv > v || (pv == v && pi < idx)) { v = pv; idx = pi; }
+        }
+        if (lane == 0) { bv[warp] = v; bi[warp] = idx; }
+        __syncthreads();
+
+        if (tid == 0)
+        {
+            int best_w = 0;
+            for (int w = 1; w < TREE_THREADS / 32; ++w)
+            {
+                if (bv[w] > bv[best_w] || (bv[w] == bv[best_w] && bi[w] < bi[best_w]))
+                    best_w = w;
+            }
+            const int at     = bi[best_w];
+            const int u      = at / k;
+            const int k_pick = at % k;
+            const int du     = depth_sh[u];
+            front[at]        = -1.0f;
+            const int64_t tok = cands[(int64_t)du * k + k_pick];
+            tok_sh[n + 1]    = tok;
+            out_toks[n + 1]  = tok;
+            depth_sh[n + 1]  = du + 1;
+            parent_sh[n + 1] = u;
+            pick_sh[n + 1]   = k_pick;
+            mask_sh[n + 1]   = mask_sh[u] | (1u << (n + 1));
+            np[n + 1]        = bv[best_w];
+        }
+        __syncthreads();
+    }
+}
+
+void dflash2_tree_build
+(
+    const at::Tensor& unary,
+    const at::Tensor& cands,
+    const at::Tensor& gate,
+    const at::Tensor& pred_cb,
+    const at::Tensor& succ_cb,
+    const at::Tensor& anchor,
+    at::Tensor& out_toks,
+    at::Tensor& out_depth,
+    at::Tensor& out_parent,
+    at::Tensor& out_mask,
+    at::Tensor& out_pick,
+    at::Tensor& out_q_weights,
+    int64_t width,
+    double beta,
+    double beta_slope,
+    double q_beta,
+    int64_t seed,
+    double output_multiplier,
+    double softcap,
+    bool softcap_post,
+    bool linear
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(unary.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DIM(unary, 3);
+    TORCH_CHECK_DIM(cands, 3);
+    TORCH_CHECK_DIM(gate, 3);
+    TORCH_CHECK_DIM(pred_cb, 2);
+    TORCH_CHECK_DIM(succ_cb, 2);
+    TORCH_CHECK_DIM(anchor, 1);
+    TORCH_CHECK_DTYPE(unary, kFloat);
+    TORCH_CHECK_DTYPE(cands, kLong);
+    TORCH_CHECK_DTYPE(anchor, kLong);
+    TORCH_CHECK_DTYPE(out_toks, kLong);
+    TORCH_CHECK_DTYPE(out_depth, kInt);
+    TORCH_CHECK_DTYPE(out_parent, kInt);
+    TORCH_CHECK_DTYPE(out_mask, kInt);
+    TORCH_CHECK_DTYPE(out_pick, kInt);
+    TORCH_CHECK_DTYPE(out_q_weights, kFloat);
+    TORCH_CHECK(gate.dtype() == at::kHalf || gate.dtype() == at::kFloat, "dflash2_tree_build: gate must be fp16 or fp32");
+    TORCH_CHECK(pred_cb.dtype() == succ_cb.dtype() && (pred_cb.dtype() == at::kHalf || pred_cb.dtype() == at::kBFloat16),
+                "dflash2_tree_build: codebooks must both be fp16 or both bf16");
+    TORCH_CHECK(unary.is_contiguous() && cands.is_contiguous() && gate.is_contiguous() &&
+                pred_cb.is_contiguous() && succ_cb.is_contiguous() && anchor.is_contiguous() &&
+                out_toks.is_contiguous() && out_depth.is_contiguous() && out_parent.is_contiguous() &&
+                out_mask.is_contiguous() && out_pick.is_contiguous() && out_q_weights.is_contiguous(),
+                "dflash2_tree_build: all tensors must be contiguous");
+
+    int bsz  = (int)unary.size(0);
+    int rows = (int)unary.size(1);
+    int k    = (int)unary.size(2);
+    int rank = (int)gate.size(2);
+    int W    = (int)width;
+    TORCH_CHECK(bsz == 1, "dflash2_tree_build: only bsz == 1 supported");
+    TORCH_CHECK(W >= 1 && W <= TREE_MAX_W, "dflash2_tree_build: width must be in 1..16");
+    TORCH_CHECK(k >= 1 && k <= TREE_MAX_K, "dflash2_tree_build: k must be in 1..32");
+    TORCH_CHECK(rows >= 1, "dflash2_tree_build: rows must be >= 1");
+    TORCH_CHECK_SHAPES_FULL(unary, cands);
+    TORCH_CHECK(gate.size(0) == 1 && gate.size(1) == rows, "dflash2_tree_build: gate shape mismatch");
+    TORCH_CHECK(pred_cb.size(1) == rank && succ_cb.sizes() == pred_cb.sizes(), "dflash2_tree_build: codebook shape mismatch");
+    TORCH_CHECK(anchor.size(0) == 1, "dflash2_tree_build: anchor shape mismatch");
+    TORCH_CHECK(out_toks.size(0) == W && out_depth.size(0) == W && out_parent.size(0) == W &&
+                out_mask.size(0) == W && out_pick.size(0) == W &&
+                out_q_weights.size(0) == W && out_q_weights.size(1) == k,
+                "dflash2_tree_build: output tensor shape mismatch");
+
+    size_t smem = (size_t)rank * sizeof(float);
+
+    #define LAUNCH_TREE(TG, TC) \
+        dflash2_tree_build_kernel<TG, TC><<<1, TREE_THREADS, smem, stream>>>( \
+            (const float*)unary.data_ptr(), (const int64_t*)cands.data_ptr(), (const TG*)gate.data_ptr(), \
+            (const TC*)pred_cb.data_ptr(), (const TC*)succ_cb.data_ptr(), (const int64_t*)anchor.data_ptr(), \
+            (int64_t*)out_toks.data_ptr(), (int32_t*)out_depth.data_ptr(), (int32_t*)out_parent.data_ptr(), \
+            (int32_t*)out_mask.data_ptr(), (int32_t*)out_pick.data_ptr(), (float*)out_q_weights.data_ptr(), \
+            rows, k, rank, W, (float)beta, (float)beta_slope, (float)q_beta, (uint64_t)seed, \
+            (float)output_multiplier, (float)softcap, softcap_post, linear \
+        );
+
+    if (gate.dtype() == at::kHalf)
+    {
+        if (pred_cb.dtype() == at::kHalf) { LAUNCH_TREE(half, half) }
+        else                              { LAUNCH_TREE(half, __nv_bfloat16) }
+    }
+    else
+    {
+        if (pred_cb.dtype() == at::kHalf) { LAUNCH_TREE(float, half) }
+        else                              { LAUNCH_TREE(float, __nv_bfloat16) }
+    }
+    #undef LAUNCH_TREE
+    cuda_check(cudaPeekAtLastError());
+}
