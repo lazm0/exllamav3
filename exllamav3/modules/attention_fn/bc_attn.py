@@ -544,7 +544,7 @@ class BCAttn:
         pn_o = programs * splits_cap * block_rows * hd_pad
         pn_ml = programs * splits_cap * block_rows * 2
         if (ROCM and self.quant and self.head_dim == 128 and self.v_head_dim == 128
-                and 1 <= q_len <= 8 and self.k_bits == self.v_bits and self.k_bits in (4, 8)):
+                and 1 <= q_len <= 16 and self.k_bits == self.v_bits and self.k_bits in (4, 8)):
             target = 2 * _get_sm_count(self.device)
             hip_splits = max(1, min(target // (bsz * self.num_kv_heads), 96))
             group_size = self.num_q_heads // self.num_kv_heads
