@@ -77,4 +77,47 @@ void hip_q_attn_decode(
     int max_kv_len
 );
 
+// Speculative tree attention metadata (fixed per-device pointer -> zero graph recapture)
+void hip_q_attn_set_tree(
+    const at::Tensor& depth,
+    const at::Tensor& mask
+);
+
+void hip_q_attn_clear_tree(int device_index = -1);
+
+// Batched in-place KV compaction along strictly ascending tree path [0, n_1, ..., n_{L-1}]
+void hip_kv_compact_quant(
+    const at::Tensor& qk_ptrs,
+    const at::Tensor& qv_ptrs,
+    const at::Tensor& sk_ptrs,
+    const at::Tensor& sv_ptrs,
+    const at::Tensor& block_table,
+    int p0,
+    const at::Tensor& path,
+    int page_size,
+    int k_row_words,
+    int v_row_words,
+    int s_row_elems
+);
+
+void hip_kv_compact_fp16(
+    const at::Tensor& k_ptrs,
+    const at::Tensor& v_ptrs,
+    int slot,
+    int kv_state_size,
+    int swa_base,
+    const at::Tensor& path,
+    int row_elems
+);
+
+void hip_kv_compact_paged_fp16(
+    const at::Tensor& k_ptrs,
+    const at::Tensor& v_ptrs,
+    const at::Tensor& block_table,
+    int p0,
+    const at::Tensor& path,
+    int page_size,
+    int row_elems
+);
+
 #endif

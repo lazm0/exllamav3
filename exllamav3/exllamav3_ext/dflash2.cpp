@@ -284,3 +284,124 @@ void dflash2_topk
     };
     kern->launch(num_rows * splits, 1, 1, args, stream);
 }
+
+void dflash2_tree_build
+(
+    const at::Tensor& unary,
+    const at::Tensor& cands,
+    const at::Tensor& gate,
+    const at::Tensor& pred_cb,
+    const at::Tensor& succ_cb,
+    const at::Tensor& anchor,
+    at::Tensor& out_toks,
+    at::Tensor& out_depth,
+    at::Tensor& out_parent,
+    at::Tensor& out_mask,
+    at::Tensor& out_pick,
+    at::Tensor& out_q_weights,
+    int64_t width,
+    double beta,
+    double beta_slope,
+    double q_beta,
+    int64_t seed,
+    double output_multiplier,
+    double softcap,
+    bool softcap_post,
+    bool linear
+)
+{
+    const Exl3DeviceGuard device_guard(unary.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DIM(unary, 3);
+    TORCH_CHECK_DIM(cands, 3);
+    TORCH_CHECK_DIM(gate, 3);
+    TORCH_CHECK_DIM(pred_cb, 2);
+    TORCH_CHECK_DIM(succ_cb, 2);
+    TORCH_CHECK_DIM(anchor, 1);
+    TORCH_CHECK_DTYPE(unary, kFloat);
+    TORCH_CHECK_DTYPE(cands, kLong);
+    TORCH_CHECK_DTYPE(anchor, kLong);
+    TORCH_CHECK_DTYPE(out_toks, kLong);
+    TORCH_CHECK_DTYPE(out_depth, kInt);
+    TORCH_CHECK_DTYPE(out_parent, kInt);
+    TORCH_CHECK_DTYPE(out_mask, kInt);
+    TORCH_CHECK_DTYPE(out_pick, kInt);
+    TORCH_CHECK_DTYPE(out_q_weights, kFloat);
+    TORCH_CHECK(gate.dtype() == at::kHalf || gate.dtype() == at::kFloat, "dflash2_tree_build: gate must be fp16 or fp32");
+    TORCH_CHECK(pred_cb.dtype() == succ_cb.dtype() && (pred_cb.dtype() == at::kHalf || pred_cb.dtype() == at::kBFloat16),
+                "dflash2_tree_build: codebooks must both be fp16 or both bf16");
+    TORCH_CHECK(unary.is_contiguous() && cands.is_contiguous() && gate.is_contiguous() &&
+                pred_cb.is_contiguous() && succ_cb.is_contiguous() && anchor.is_contiguous() &&
+                out_toks.is_contiguous() && out_depth.is_contiguous() && out_parent.is_contiguous() &&
+                out_mask.is_contiguous() && out_pick.is_contiguous() && out_q_weights.is_contiguous(),
+                "dflash2_tree_build: all tensors must be contiguous");
+
+    int bsz  = (int) unary.size(0);
+    int rows = (int) unary.size(1);
+    int k    = (int) unary.size(2);
+    int rank = (int) gate.size(2);
+    int W    = (int) width;
+    TORCH_CHECK(bsz == 1, "dflash2_tree_build: only bsz == 1 supported");
+    TORCH_CHECK(W >= 1 && W <= 16, "dflash2_tree_build: width must be in 1..16");
+    TORCH_CHECK(k >= 1 && k <= 32, "dflash2_tree_build: k must be in 1..32");
+    TORCH_CHECK(rows >= 1, "dflash2_tree_build: rows must be >= 1");
+    TORCH_CHECK_SHAPES_FULL(unary, cands);
+    TORCH_CHECK(gate.size(0) == 1 && gate.size(1) == rows, "dflash2_tree_build: gate shape mismatch");
+    TORCH_CHECK(pred_cb.size(1) == rank && succ_cb.sizes() == pred_cb.sizes(), "dflash2_tree_build: codebook shape mismatch");
+    TORCH_CHECK(anchor.size(0) == 1, "dflash2_tree_build: anchor shape mismatch");
+    TORCH_CHECK(out_toks.size(0) == W && out_depth.size(0) == W && out_parent.size(0) == W &&
+                out_mask.size(0) == W && out_pick.size(0) == W &&
+                out_q_weights.size(0) == W && out_q_weights.size(1) == k,
+                "dflash2_tree_build: output tensor shape mismatch");
+
+    constexpr int TREE_THREADS = 512;
+    size_t smem = (size_t) rank * sizeof(float);
+
+    int gate_f32 = gate.dtype() == at::kFloat ? 1 : 0;
+    int cb_bf16 = pred_cb.dtype() == at::kBFloat16 ? 1 : 0;
+    char key[80];
+    snprintf(key, sizeof(key), "dflash2_tree_build_g%d_c%d_r%d_k%d_w%d", gate_f32, cb_bf16, rank, k, W);
+    auto kern = rtc_get_or_compile(
+        unary.get_device(),
+        key,
+        {"rtc_kernels/dflash2.cuh"},
+        "dflash2_tree_build_rtc",
+        {
+            {"KERNEL_KIND", "3"},
+            {"K_TG_FP32", std::to_string(gate_f32)},
+            {"K_TC_BF16", std::to_string(cb_bf16)},
+        },
+        {},
+        TREE_THREADS, 1, 1,
+        smem
+    );
+
+    const void* unary_p = unary.data_ptr();
+    const void* cands_p = cands.data_ptr();
+    const void* gate_p = gate.data_ptr();
+    const void* pred_p = pred_cb.data_ptr();
+    const void* succ_p = succ_cb.data_ptr();
+    const void* anchor_p = anchor.data_ptr();
+    void* toks_p = out_toks.data_ptr();
+    void* depth_p = out_depth.data_ptr();
+    void* parent_p = out_parent.data_ptr();
+    void* mask_p = out_mask.data_ptr();
+    void* pick_p = out_pick.data_ptr();
+    void* qw_p = out_q_weights.data_ptr();
+    float beta_f = (float) beta;
+    float beta_slope_f = (float) beta_slope;
+    float q_beta_f = (float) q_beta;
+    uint64_t seed_u = (uint64_t) seed;
+    float mult_f = (float) output_multiplier;
+    float softcap_f = (float) softcap;
+
+    void* args[] =
+    {
+        &unary_p, &cands_p, &gate_p, &pred_p, &succ_p, &anchor_p,
+        &toks_p, &depth_p, &parent_p, &mask_p, &pick_p, &qw_p,
+        &rows, &k, &rank, &W, &beta_f, &beta_slope_f, &q_beta_f, &seed_u,
+        &mult_f, &softcap_f, &softcap_post, &linear
+    };
+    kern->launch(1, 1, 1, args, stream);
+}

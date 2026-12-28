@@ -275,6 +275,7 @@ class DFlash2Selector(Module):
         self.succ_codebook = None
         self._pinned_store = {}
         self._topk_bufs = None
+        self._tree_bufs = None
         self.caps.update({"x_cpu": True})
 
     def optimizer_targets(self):
@@ -481,3 +482,120 @@ class DFlash2Selector(Module):
             draft_sample["out_probs"] = (cands, torch.stack(prob_steps, dim = 1))
         out = torch.stack(path, dim = 1)
         return out, (torch.stack(confidence, dim = 1) if return_confidence else None)
+
+
+    def build_tree_candidates(
+        self,
+        hidden: torch.Tensor,
+        unary: torch.Tensor,
+        cands: torch.Tensor,
+        anchor_ids: torch.Tensor,
+        width: int = 16,
+        beta: float = 4.0,
+        beta_slope: float = 0.0,
+        q_beta: float = 0.0,
+        seed: int = 0,
+        output_multiplier: float = 1.0,
+        softcap: float = 0.0,
+        softcap_post: bool = True,
+        linear: bool = False,
+    ) -> dict:
+        """Build a W-node best-first speculative tree (greedy or without-replacement sampled)
+        on CUDA from pre-selected top-k candidates (bsz == 1)."""
+        gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
+        dev = hidden.device
+        k = unary.shape[-1]
+        key = (width, k, dev)
+        tbuf = self._tree_bufs
+        if tbuf is None or tbuf[0] != key:
+            out_toks      = torch.empty((width,), dtype = torch.long, device = dev)
+            out_depth     = torch.empty((width,), dtype = torch.int32, device = dev)
+            out_parent    = torch.empty((width,), dtype = torch.int32, device = dev)
+            out_mask      = torch.empty((width,), dtype = torch.int32, device = dev)
+            out_pick      = torch.empty((width,), dtype = torch.int32, device = dev)
+            out_q_weights = torch.empty((width, k), dtype = torch.float, device = dev)
+            self._tree_bufs = (key, out_toks, out_depth, out_parent, out_mask, out_pick, out_q_weights)
+        else:
+            _, out_toks, out_depth, out_parent, out_mask, out_pick, out_q_weights = tbuf
+
+        anchor_dev = anchor_ids.long().to(dev, non_blocking = anchor_ids.is_pinned()).contiguous()
+        ext.dflash2_tree_build(
+            unary.float().contiguous(),
+            cands.long().contiguous(),
+            gate.contiguous(),
+            self.pred_codebook,
+            self.succ_codebook,
+            anchor_dev,
+            out_toks,
+            out_depth,
+            out_parent,
+            out_mask,
+            out_pick,
+            out_q_weights,
+            int(width),
+            float(beta),
+            float(beta_slope),
+            float(q_beta),
+            int(seed),
+            float(output_multiplier),
+            float(softcap),
+            bool(softcap_post),
+            bool(linear),
+        )
+        return {
+            "toks": out_toks,
+            "depth": out_depth,
+            "parent": out_parent,
+            "mask": out_mask,
+            "pick": out_pick,
+            "q_weights": out_q_weights,
+            "cands": cands[0],
+            "sampled": q_beta > 0.0,
+            "width": width,
+        }
+
+
+    def build_tree_block(
+        self,
+        hidden: torch.Tensor,
+        logits: torch.Tensor,
+        anchor_ids: torch.Tensor,
+        vocab_size: int | None = None,
+        scale: float = 1.0,
+        softcap: float = 0.0,
+        width: int = 16,
+        beta: float = 4.0,
+        beta_slope: float = 0.0,
+        q_beta: float = 0.0,
+        seed: int = 0,
+        tree_output_multiplier: float = 1.0,
+        tree_softcap: float = 0.0,
+        tree_softcap_post: bool = True,
+        linear: bool = False,
+    ) -> dict:
+        vocab_size = vocab_size or logits.shape[-1]
+        bsz, rows = logits.shape[:2]
+        cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
+        if cuda and self.top_k in (8, 16, 32) and logits.stride(-1) == 1:
+            tbuf = self._topk_bufs
+            key = (bsz, rows, self.top_k, hidden.device)
+            if tbuf is None or tbuf[0] != key:
+                unary = torch.empty((bsz, rows, self.top_k), dtype = torch.float, device = hidden.device)
+                cands = torch.empty((bsz, rows, self.top_k), dtype = torch.long, device = hidden.device)
+                self._topk_bufs = (key, unary, cands)
+            else:
+                _, unary, cands = tbuf
+            ext.dflash2_topk(logits, vocab_size, scale, softcap, unary, cands)
+        else:
+            logits = logits[..., :vocab_size].float() * scale
+            if softcap > 0.0:
+                logits = torch.tanh(logits / softcap) * softcap
+            unary, cands = torch.topk(logits, self.top_k, dim = -1, sorted = False)
+        return self.build_tree_candidates(
+            hidden, unary, cands, anchor_ids,
+            width = width, beta = beta, beta_slope = beta_slope,
+            q_beta = q_beta, seed = seed,
+            output_multiplier = tree_output_multiplier,
+            softcap = tree_softcap, softcap_post = tree_softcap_post,
+            linear = linear,
+        )

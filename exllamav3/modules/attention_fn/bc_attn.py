@@ -464,13 +464,15 @@ class BCAttn:
             self.log_scale = self.log_scale or bool(rb.clip.log_alpha)
         self.slot_widths = {}
         self._init_static_caps()
-        if ROCM and self.quant:
+        if ROCM and (self.quant or os.environ.get("EXL3_ROCM_HIP_QATTN_FP16", "1") != "0" or os.environ.get("EXL3_DFLASH2_TREE", "0") != "0"):
             from .triton_paged import _normalize_window
             wl, wr = _normalize_window(self.window_size)
+            kb = int(self.k_bits) if self.quant else 16
+            vb = int(self.v_bits) if self.quant else 16
             self.bc.set_hip_qattn(
                 sm_scale = float(self.sm_scale),
-                k_bits = int(self.k_bits),
-                v_bits = int(self.v_bits),
+                k_bits = kb,
+                v_bits = vb,
                 window_left = int(wl),
                 window_right = int(wr),
                 softcap = float(self.softcap or 0.0),
@@ -564,8 +566,8 @@ class BCAttn:
         hd_pad, _, _, _, block_rows, programs, splits_cap, _, _ = self._dense_geometry(bsz, q_len)
         pn_o = programs * splits_cap * block_rows * hd_pad
         pn_ml = programs * splits_cap * block_rows * 2
-        if (ROCM and self.quant and self.head_dim == 128 and self.v_head_dim == 128
-                and 1 <= q_len <= 16 and self.k_bits == self.v_bits and self.k_bits in (4, 8)):
+        if (ROCM and self.head_dim == 128 and self.v_head_dim == 128
+                and 1 <= q_len <= 16 and (not self.quant or (self.k_bits == self.v_bits and self.k_bits in (4, 8)))):
             target = 2 * _get_sm_count(self.device)
             hip_splits = max(1, min(target // (bsz * self.num_kv_heads), 96))
             group_size = self.num_q_heads // self.num_kv_heads

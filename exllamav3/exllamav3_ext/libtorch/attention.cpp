@@ -835,7 +835,7 @@ void BC_Attention::set_hip_qattn
 bool BC_Attention::use_hip_qattn(int q_len, int regime, const Slot& s) const
 {
 #if defined(USE_ROCM)
-    if (!hip_qattn || !quant_cache || regime != 0 || s.hip_splits_cap <= 0)
+    if (!hip_qattn || regime != 0 || s.hip_splits_cap <= 0)
         return false;
     return hip_q_attn_eligible(
         num_q_heads, num_kv_heads, head_dim, v_head_dim, page_size,
@@ -1531,8 +1531,8 @@ void BC_Attention::run_gr
             s.q,
             cache_k,
             cache_v,
-            cache_k_scales.value(),
-            cache_v_scales.value(),
+            quant_cache ? cache_k_scales.value() : cache_k,
+            quant_cache ? cache_v_scales.value() : cache_v,
             block_table,
             cache_seqlens,
             s.partial_o,

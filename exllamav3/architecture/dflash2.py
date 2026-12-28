@@ -1,7 +1,10 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 import weakref
+
+from ..ext import exllamav3_ext as ext
 
 from ..cache import Cache
 from ..model.config import no_default
@@ -331,6 +334,82 @@ class DFlash2Model(Model):
         dflash_update_kv_from_target(self, target_hidden, cache, params, lengths)
 
 
+    def _lm_screen_topk(
+        self,
+        lm,
+        state_rows: torch.Tensor,
+        params: dict,
+        vocab_size: int,
+        scale: float,
+        softcap: float,
+        head_softcap: bool,
+        head_pre_scale: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Opt-in lossless 1-bit block-screen + exact EXL3 rescore for draft top-k
+        (EXL3_DRAFT_LM_SCREEN=1). Returns (unary, cands) on lm's device, or None if ineligible."""
+        if os.environ.get("EXL3_DRAFT_LM_SCREEN", "0") == "0":
+            return None
+        if not hasattr(ext, "exl3_lmq_build") or getattr(lm, "quant_type", None) != "exl3":
+            return None
+        inner = lm.inner
+        if (
+            not isinstance(inner.K, int)
+            or not (4 <= inner.K <= 8)
+            or inner.bias is not None
+            or (inner.in_features % 128) != 0
+            or (inner.out_features % 128) != 0
+            or state_rows.shape[0] != 1
+            or not (1 <= state_rows.shape[1] <= 16)
+        ):
+            return None
+        M = int(state_rows.shape[1])
+        K = int(inner.in_features)
+        N = int(inner.out_features)
+        top_k = int(self.selector.top_k)
+        q_bits = int(os.environ.get("EXL3_DRAFT_LM_SCREEN_BITS", "2"))
+        if q_bits not in (1, 2):
+            q_bits = 2
+        dev = inner.trellis.device
+        cache = getattr(lm, "_draft_lm_screen_cache", None)
+        if cache is None or cache["trellis_ptr"] != inner.trellis.data_ptr() or cache["q_bits"] != q_bits:
+            w_q_shape = (N // 128, K // 64, 8, 16, 2) if q_bits == 1 else (N // 128, K // 64, 8, 16, 4)
+            w_q = torch.empty(w_q_shape, dtype = torch.int32, device = dev)
+            col_scale = torch.empty((N,), dtype = torch.float32, device = dev)
+            ext.exl3_lmq_build(inner.trellis, w_q, col_scale, inner.K, inner.mcg, inner.mul1, q_bits)
+            n_blks = N // 128
+            ws_floats = 16 * 1024 * 128 + 16 * n_blks + 2048 + 16 * K // 4 + 64
+            workspace = torch.empty((ws_floats,), dtype = torch.float32, device = dev)
+            x_had = torch.empty((16, K), dtype = torch.half, device = dev)
+            out_vals = torch.empty((1, 16, top_k), dtype = torch.float32, device = dev)
+            out_idx = torch.empty((1, 16, top_k), dtype = torch.long, device = dev)
+            cache = {
+                "trellis_ptr": inner.trellis.data_ptr(),
+                "q_bits": q_bits,
+                "w_q": w_q,
+                "col_scale": col_scale,
+                "workspace": workspace,
+                "x_had": x_had,
+                "out_vals": out_vals,
+                "out_idx": out_idx,
+            }
+            lm._draft_lm_screen_cache = cache
+
+        x = lm.prepare_for_device(state_rows.half(), params).reshape(M, K).contiguous()
+        x_had = cache["x_had"][:M]
+        out_vals = cache["out_vals"][:, :M, :].contiguous()
+        out_idx = cache["out_idx"][:, :M, :].contiguous()
+        ext.had_r_128(x, x_had, inner.suh, None, 1.0)
+        eff_scale = float(scale) * (float(getattr(lm, "pre_scale", 1.0)) if head_pre_scale else 1.0)
+        eff_softcap = float(softcap) if softcap > 0.0 else (float(getattr(lm, "softcap", 0.0)) if head_softcap else 0.0)
+        top_b = int(os.environ.get("EXL3_DRAFT_LM_SCREEN_TOPB", "48"))
+        ext.exl3_lmq_screen_rescore_topk(
+            x_had, inner.trellis, inner.svh, cache["w_q"], cache["col_scale"],
+            cache["workspace"], out_vals, out_idx,
+            inner.K, inner.mcg, inner.mul1, q_bits, vocab_size, top_b, eff_scale, eff_softcap,
+        )
+        return out_vals, out_idx
+
+
     def sample_from_state(
         self,
         state: torch.Tensor,
@@ -373,6 +452,68 @@ class DFlash2Model(Model):
         vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
         ds = params.get("draft_sample")
         ds_kw = {"draft_sample": ds} if ds is not None else {}
+        # Fork: 16-node best-first speculative tree (EXL3_DFLASH2_TREE=1). Additive to dev's
+        # hybrid drafting: the tree builder replaces the flat top-k walk for the draft step only,
+        # and falls through to the regular paths when the config is absent.
+        tree_cfg = params.get("dflash2_tree")
+        if tree_cfg is not None:
+            tree_out_mult = getattr(lm, "pre_scale", 1.0) if raw_unscaled else 1.0
+            tree_softcap = getattr(lm, "softcap", 0.0) if raw_unscaled else (cap if after else 0.0)
+            tree_softcap_post = True if raw_unscaled else after
+            t_kwargs = dict(
+                width = int(tree_cfg.get("width", 16)),
+                beta = float(tree_cfg.get("beta", 4.0)),
+                beta_slope = float(tree_cfg.get("beta_slope", 0.0)),
+                q_beta = float(tree_cfg.get("q_beta", 0.0)),
+                seed = int(tree_cfg.get("seed", 0)),
+                linear = bool(tree_cfg.get("linear", False)),
+            )
+            scr = self._lm_screen_topk(
+                lm, state[:, 1:], params, vocab_size,
+                scale = self.config.output_multiplier, softcap = topk_cap,
+                head_softcap = not raw, head_pre_scale = not raw_unscaled,
+            )
+            if scr is not None:
+                unary, cands = scr
+                tree = self.selector.build_tree_candidates(
+                    to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
+                    output_multiplier = tree_out_mult, softcap = tree_softcap, softcap_post = tree_softcap_post,
+                    **t_kwargs,
+                )
+                params["dflash2_tree_out"] = tree
+                return tree["toks"].unsqueeze(0)
+            sh = getattr(lm, "sparse_head", None)
+            flag = params.get("sparse_head") if sh is not None else None
+            if flag is True and sh.ready and sh.n_active >= self.selector.top_k:
+                unary, cands = sh.topk(
+                    lm.prepare_for_device(state[:, 1:].half(), params), self.selector.top_k,
+                    scale = self.config.output_multiplier, softcap = topk_cap,
+                    head_softcap = not raw, head_pre_scale = not raw_unscaled, vocab_size = vocab_size,
+                )
+                if cands.shape[-1] == self.selector.top_k:
+                    tree = self.selector.build_tree_candidates(
+                        to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
+                        output_multiplier = tree_out_mult, softcap = tree_softcap, softcap_post = tree_softcap_post,
+                        **t_kwargs,
+                    )
+                    params["dflash2_tree_out"] = tree
+                    return tree["toks"].unsqueeze(0)
+            lm_params = dict(params, **head_params) if raw else params
+            logits = lm.prepare_for_device(state.half(), lm_params)
+            logits = lm.forward(logits, lm_params)
+            tree = self.selector.build_tree_block(
+                to_device(state[:, 1:], dev), to_device(logits[:, 1:], dev), anchor,
+                vocab_size = vocab_size,
+                scale = self.config.output_multiplier,
+                softcap = topk_cap,
+                tree_output_multiplier = tree_out_mult,
+                tree_softcap = tree_softcap,
+                tree_softcap_post = tree_softcap_post,
+                **t_kwargs,
+            )
+            params["dflash2_tree_out"] = tree
+            return tree["toks"].unsqueeze(0)
+
         if target.loaded_tp:
             # Tensor-parallel target: each rank takes the selector's top-k over its vocabulary slice of
             # the head and the candidates are merged on the output device, so only k ids and scores per
@@ -389,6 +530,21 @@ class DFlash2Model(Model):
             )
             if ds is not None and "out_probs" in ds:
                 params["draft_probs"] = ds.pop("out_probs")
+            if export_conf:
+                params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
+            return out
+
+        scr = self._lm_screen_topk(
+            lm, state[:, 1:], params, vocab_size,
+            scale = self.config.output_multiplier, softcap = topk_cap,
+            head_softcap = not raw, head_pre_scale = not raw_unscaled,
+        )
+        if scr is not None:
+            unary, cands = scr
+            out, confidence = self.selector.walk_candidates(
+                to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
+                return_confidence = export_conf,
+            )
             if export_conf:
                 params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
             return out
