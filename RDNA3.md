@@ -4,7 +4,7 @@ This repository is a personal hardware-focused fork of [`turboderp-org/exllamav3
 
 ## Versioning & Branch Layout
 
-- **Version scheme:** `<upstream_version>+rdna3.<rev>` (PEP 440 local version identifier, e.g. `1.7.6+rdna3.1` = upstream `v1.7.6` + RDNA 3 fork revision 1).
+- **Version scheme:** `<upstream_version>+rdna3.<rev>` (PEP 440 local version identifier, e.g. `1.7.6+rdna3.2` = upstream `v1.7.6` + RDNA 3 fork revision 2).
 - **`upstream` branch:** Clean mirror of `turboderp-org/exllamav3` `master`.
 - **`rdna3` branch:** Active fork branch with RDNA 3 patches rebased onto `upstream`.
 - **`master` branch:** Tracks `rdna3` (default branch for builds and checkouts).
