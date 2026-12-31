@@ -1,6 +1,6 @@
 
 > [!NOTE]
-> **RDNA3 Fork (`1.7.6+rdna3.1`):** This fork tracks [`turboderp-org/exllamav3`](https://github.com/turboderp-org/exllamav3) and maintains hardware-specific HIP/WMMA optimizations for AMD RDNA 3 (`gfx1100`) GPUs on the `rdna3` branch. See [RDNA3.md](RDNA3.md) for patch details and build notes.
+> **RDNA3 Fork (`1.7.6+rdna3.2`):** This fork tracks [`turboderp-org/exllamav3`](https://github.com/turboderp-org/exllamav3) and maintains hardware-specific HIP/WMMA optimizations for AMD RDNA 3 (`gfx1100`) GPUs on the `rdna3` branch. See [RDNA3.md](RDNA3.md) for patch details and build notes.
 
 <p align="center">
   <img src="doc/logo.png" width="640" alt="Llama 3.1 8B Instruct quantization benchmark across bits per weight">
