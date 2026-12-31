@@ -35,7 +35,7 @@
 #include "../util.h"
 #include "../util.cuh"
 #include "../graph.cuh"
-#include "rdna_wmma.cuh"
+#include "q_attn_wmma_frag_rdna.cuh"
 #include "q_attn_wmma_rdna.cuh"
 
 #include <cstring>

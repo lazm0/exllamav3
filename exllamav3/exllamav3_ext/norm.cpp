@@ -299,7 +299,7 @@ void rms_norm_sandwich
     float scale_pre
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(y_sub.device());
+    const Exl3DeviceGuard device_guard(y_sub.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIV(y_sub, -1, 4);

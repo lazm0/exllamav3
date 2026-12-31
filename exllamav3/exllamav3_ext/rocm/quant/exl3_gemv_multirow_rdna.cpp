@@ -482,9 +482,9 @@ bool exl3_mgemv_multirow_conv1d_try_launch
     // 2. Sliced GEMV with fused output Hadamard + GDN conv1d + SiLU epilogue
     {
         int n_tiles = size_n / 16;
-        const int m_tile = exl3_gemv_mr_row_tile(size_m, K, cb);
-        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm_out, m_tile);
+        int m_tile = exl3_gemv_mr_row_tile(size_m, K, cb);
         if (m_tile > 4) m_tile = 4;
+        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm_out, m_tile);
         int core = exl3_gemv_core_mode();
         int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, bszm_out, warps);
         int conv_hist_i = conv_history ? 1 : 0;

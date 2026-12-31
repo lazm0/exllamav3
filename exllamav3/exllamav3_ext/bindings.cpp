@@ -54,7 +54,6 @@
 #include "cache/q_cache.cuh"
 #if defined(USE_ROCM)
 #include "rocm/q_attn_wmma_rdna.cuh"
-#include "rocm/quant/exl3_lmq_rdna.cuh"
 #endif
 
 #include "histogram.cuh"
@@ -456,8 +455,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hip_kv_compact_quant", &hip_kv_compact_quant, "hip_kv_compact_quant");
     m.def("hip_kv_compact_fp16", &hip_kv_compact_fp16, "hip_kv_compact_fp16");
     m.def("hip_kv_compact_paged_fp16", &hip_kv_compact_paged_fp16, "hip_kv_compact_paged_fp16");
-    m.def("exl3_lmq_build", &exl3_lmq_build, "exl3_lmq_build");
-    m.def("exl3_lmq_screen_rescore_topk", &exl3_lmq_screen_rescore_topk, "exl3_lmq_screen_rescore_topk");
 #endif
     m.def("dequant_cache_cont", &dequant_cache_cont, "dequant_cache_cont");
     m.def("quant_cache_paged", &quant_cache_paged, "quant_cache_paged");
