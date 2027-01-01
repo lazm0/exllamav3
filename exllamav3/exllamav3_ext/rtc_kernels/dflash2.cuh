@@ -585,7 +585,7 @@ void dflash2_tree_build_rtc
         if (d < rows)
         {
             const i64 pred = tok_sh[n];
-            const int64_t g_off = (int64_t) d * rank;
+            const i64 g_off = (i64) d * rank;
             for (int r = tid; r < rank; r += DFLASH2_TREE_THREADS)
                 key[r] = dflash2_tree_cb(pred_cb, pred * rank + r) * dflash2_tree_gate(gate, g_off + r);
             __syncthreads();
@@ -594,7 +594,7 @@ void dflash2_tree_build_rtc
             const float* u_row = unary + (i64) d * k;
             for (int c = warp; c < k; c += DFLASH2_TREE_THREADS / 32)
             {
-                const int64_t b_off = c_row[c] * rank;
+                const i64 b_off = c_row[c] * rank;
                 float dot = 0.0f;
                 for (int r = lane; r < rank; r += 32)
                     dot += key[r] * dflash2_tree_cb(succ_cb, b_off + r);
