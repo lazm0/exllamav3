@@ -26,6 +26,7 @@
 #include "rtc_types.cuh"
 #include "rtc_fp16.cuh"
 #include "rtc_ptx.cuh"
+#include "rtc_det_gemm.cuh"
 
 #ifndef KERNEL_KIND
 #define KERNEL_KIND 0
@@ -481,7 +482,7 @@ RTC_INLINE void scan_body
                 float* sh_k_rd = sh_k + bt * bts;
                 RTC_UNROLL
                 for (int e = 0; e < MAX_BTS; ++e)
-                    if (e < bts) sum = sum + sh_k_rd[e] * st[e];
+                    if (e < bts) sum = rtc_det_fmaf_rn(sh_k_rd[e], st[e], sum);
                 sh_dot1[bt][t] = sum;
             }
             __syncthreads();
@@ -497,8 +498,8 @@ RTC_INLINE void scan_body
             {
                 float dot1 = 0.0f;
                 RTC_UNROLL
-                for (int si = 0; si < SUBK; ++si) dot1 += sh_dot1[si][t];
-                v -= dot1 * g_h;
+                for (int si = 0; si < SUBK; ++si) dot1 = rtc_det_fadd_rn(dot1, sh_dot1[si][t]);
+                v = rtc_det_fmaf_rn(-dot1, g_h, v);
             }
 
             float v_out = 0.0f;
@@ -511,9 +512,10 @@ RTC_INLINE void scan_body
                 if (e < bts)
                 {
                     float state = st[e];
-                    state = state * g_h + sh_k_rd[e] * v * beta_h;
+                    float delta_term = rtc_det_fmul_rn(rtc_det_fmul_rn(sh_k_rd[e], v), beta_h);
+                    state = rtc_det_fmaf_rn(state, g_h, delta_term);
                     st[e] = state;
-                    v_out = v_out + sh_q_rd[e] * state;
+                    v_out = rtc_det_fmaf_rn(sh_q_rd[e], state, v_out);
                 }
             }
             sh_dot2[bt][t] = v_out;
@@ -763,9 +765,9 @@ RTC_INLINE void scan_body_128
             for (int e = 0; e < BTS; ++e)
             {
                 if constexpr (CHANNELWISE)
-                    sum = sum + sh_k_rd[e] * sh_g_rd[e] * st[e];
+                    sum = rtc_det_fmaf_rn(rtc_det_fmul_rn(sh_k_rd[e], sh_g_rd[e]), st[e], sum);
                 else
-                    sum = sum + sh_k_rd[e] * st[e];
+                    sum = rtc_det_fmaf_rn(sh_k_rd[e], st[e], sum);
             }
             sh_dot1[bt][t] = sum;
         }
@@ -777,8 +779,8 @@ RTC_INLINE void scan_body_128
             const float beta_h = rtc_bf16_to_f(beta[head]);
             float dot1 = 0.0f;
             RTC_UNROLL
-            for (int si = 0; si < SUBK; ++si) dot1 += sh_dot1[si][t];
-            const float v = rtc_bf16_to_f(gl_v[t]) - dot1 * g_h;
+            for (int si = 0; si < SUBK; ++si) dot1 = rtc_det_fadd_rn(dot1, sh_dot1[si][t]);
+            const float v = rtc_det_fmaf_rn(-dot1, g_h, rtc_bf16_to_f(gl_v[t]));
             float v_out = 0.0f;
             float* sh_k_rd = sh_k + bt * BTS;
             float* sh_g_rd = sh_g + bt * BTS;
@@ -788,9 +790,11 @@ RTC_INLINE void scan_body_128
             for (int e = 0; e < BTS; ++e)
             {
                 float state = st[e];
-                state = state * (CHANNELWISE ? sh_g_rd[e] : g_h) + sh_k_rd[e] * v * beta_h;
+                float g_eff = CHANNELWISE ? sh_g_rd[e] : g_h;
+                float delta_term = rtc_det_fmul_rn(rtc_det_fmul_rn(sh_k_rd[e], v), beta_h);
+                state = rtc_det_fmaf_rn(state, g_eff, delta_term);
                 st[e] = state;
-                v_out = v_out + sh_q_rd[e] * state;
+                v_out = rtc_det_fmaf_rn(sh_q_rd[e], state, v_out);
             }
             sh_dot2[bt][t] = v_out;
         }

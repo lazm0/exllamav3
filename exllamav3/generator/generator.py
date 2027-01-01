@@ -312,6 +312,8 @@ class Generator:
         self.ngram_match_min = ngram_match_min
         # The widest verification pass any round can take: the regular drafter's window or a hybrid draft
         self.hybrid_draft_tokens = max(0, hybrid_draft_tokens or 0)
+        if not self.hybrid_draft_tokens and os.environ.get("EXL3_SUFFIX_CASCADE", "0") != "0":
+            self.hybrid_draft_tokens = max(1, int(os.environ.get("EXL3_SUFFIX_CASCADE_LEN", "15")))
         self._hybrid_can_skip_draft = (
             self.draft_model is None
             or bool(self.draft_model.caps.get("dflash_draft"))
@@ -1784,7 +1786,11 @@ class Generator:
                     q_beta = 0.0 if is_greedy else float(os.environ.get("EXL3_DFLASH2_TREE_QBETA", "9.0"))
                     tree_seed = 0
                     if q_beta > 0.0:
-                        tree_seed = (job.rng.randint(0, (1 << 31) - 1) << 32) | job.rng.randint(0, (1 << 32) - 1)
+                        if getattr(job, "_pos_rng_enabled", False):
+                            seq_pos = len(job.sequences[0].sequence_ids)
+                            tree_seed = job._splitmix64(seq_pos, 0x54524545) & 0x7FFFFFFFFFFFFFFF
+                        else:
+                            tree_seed = (job.rng.randint(0, (1 << 31) - 1) << 32) | job.rng.randint(0, (1 << 32) - 1)
                     tree_cfg = {
                         "width": tree_width,
                         "beta": float(os.environ.get("EXL3_DFLASH2_TREE_BETA", "4.0")),
@@ -2587,14 +2593,15 @@ class Generator:
                         q_rem = list(t_q_weights[cur])
                         mass = 1.0
                         rejected_any = False
-                        for m in ch_list:
+                        for ch_i, m in enumerate(ch_list):
                             z = sum(q_rem)
                             if z <= 0.0:
                                 break
                             x = t_pick[m]
                             qx = q_rem[x]
                             px = p_cands[x]
-                            if job.rng.random() * mass * qx < px * z:
+                            u_draw = job.pos_random(p0 + len(path) - 1, 0x100 + ch_i) if getattr(job, "_pos_rng_enabled", False) else job.rng.random()
+                            if u_draw * mass * qx < px * z:
                                 chosen_tok = t_toks[m]
                                 nxt = m
                                 break
@@ -2619,7 +2626,7 @@ class Generator:
                             p_dist.index_copy_(0, cands_d_gpu, torch.tensor(p_cands, dtype = torch.float, device = p_dist.device))
                     if nxt < 0:
                         # Sample bonus token from residual distribution p_dist via Gumbel-max
-                        rand_u32 = job.rng.randint(0, (1 << 32) - 1)
+                        rand_u32 = job.pos_rand_u32(p0 + len(path) - 1, 0) if getattr(job, "_pos_rng_enabled", False) else job.rng.randint(0, (1 << 32) - 1)
                         g_buf = torch.empty_like(p_dist)
                         ext.gumbel_noise_log(p_dist.unsqueeze(0), g_buf.unsqueeze(0), rand_u32)
                         chosen_tok = int(torch.argmax(g_buf).item())

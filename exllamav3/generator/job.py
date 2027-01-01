@@ -8,6 +8,7 @@ import numpy as np
 from .pagetable import Sequence, cache_salt_hash, tensor_hash_checksum, random_hash, is_content_hash, prev_ids
 from .filter import Filter
 import math
+import os
 import random
 import time
 from ..ext import exllamav3_ext as ext
@@ -235,6 +236,8 @@ class Job:
         self.min_new_tokens = min_new_tokens
         self.new_tokens = 0 if self.prefix_token is None else -1
         self.sampler = sampler
+        self._seed = seed
+        self._pos_rng_enabled = (seed is not None) and (os.environ.get("EXL3_POS_RNG", "1") != "0")
         self.rng = rq_state.get("rng")
         if self.rng is None:
             self.rng = random.Random() if seed is None else random.Random(seed)
@@ -782,10 +785,15 @@ class Job:
             fwd_kw = {"logit_mask": self.device_logit_mask}
             if draft_verify is not None and self.new_tokens >= 0 and hasattr(self.sampler, "draft_sample_spec"):
                 fwd_kw["draft_verify"] = draft_verify
+            if self._pos_rng_enabled:
+                abs_pos = len(self.sequences[0].sequence_ids)
+                rand_u32 = self.pos_rand_u32(abs_pos)
+            else:
+                rand_u32 = self.rng.randint(0, (1<<32)-1)
             next_token = self.sampler.forward(
                 logits,
                 self.current_device_ids,
-                self.rng.randint(0, (1<<32)-1),
+                rand_u32,
                 self.generator.tokenizer,
                 **fwd_kw,
             )
@@ -805,6 +813,20 @@ class Job:
 
         return next_token, next_k_tokens, next_k_probs, next_prob
 
+
+    def _splitmix64(self, pos: int, salt: int = 0) -> int:
+        mask = 0xFFFFFFFFFFFFFFFF
+        z = ((int(self._seed) & mask) ^ ((int(pos) * 0x9E3779B97F4A7C15) & mask) ^ ((int(salt) * 0xBF58476D1CE4E5B9) & mask)) & mask
+        z = (z + 0x9E3779B97F4A7C15) & mask
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+        return (z ^ (z >> 31)) & mask
+
+    def pos_rand_u32(self, pos: int, salt: int = 0) -> int:
+        return (self._splitmix64(pos, salt) >> 32) & 0xFFFFFFFF
+
+    def pos_random(self, pos: int, salt: int = 0) -> float:
+        return (self._splitmix64(pos, salt) >> 11) * (1.0 / 9007199254740992.0)
 
     def requeue_due(self):
         """The accepted tokens have reached this segment's requeue point"""

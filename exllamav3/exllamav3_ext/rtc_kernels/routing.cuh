@@ -76,7 +76,8 @@ RTC_INLINE void warp_reduce_best_f32(float& key, float& payload, int& idx)
         float other_key = rtc_shfl_down(key, offset);
         float other_payload = rtc_shfl_down(payload, offset);
         int other_idx = rtc_shfl_down(idx, offset);
-        if (other_key > key)
+        // Deterministic lower-index tie-break on ROCm (matches CUDA ballot+ffs & GGUFlash §3.2)
+        if (other_key > key || (other_key == key && other_idx >= 0 && (idx < 0 || other_idx < idx)))
         {
             key = other_key;
             payload = other_payload;
